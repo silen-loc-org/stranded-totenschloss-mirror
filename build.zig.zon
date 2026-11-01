@@ -1,6 +1,6 @@
 .{
     .name = .totenschloss,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0xb645084142e88673,
     .minimum_zig_version = "0.14.1",
     .dependencies = .{},
@@ -10,3 +10,4 @@
         "src",
     },
 }
+
