@@ -1,0 +1,12 @@
+# Zig
+.zig-cache/
+zig-out/
+
+# Local runtime state (DuckDB extension cache, spill files)
+storage/
+
+# DuckDB C library, fetched by scripts/fetch-duckdb.sh
+vendor/
+
+# Local secrets
+.env

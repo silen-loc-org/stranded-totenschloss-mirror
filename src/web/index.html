@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Totenschloss</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="sigil" aria-hidden="true">☠</span>
+          <h1>Totenschloss</h1>
+          <span class="tagline">Deadlock data, in conversation</span>
+        </div>
+        <button id="new-chat" type="button" class="ghost">New chat</button>
+      </header>
+
+      <main id="log" class="log" aria-live="polite">
+        <section class="intro">
+          <p>
+            Ask about heroes, matches and players in Deadlock. Answers come with the numbers behind them.
+          </p>
+        </section>
+      </main>
+
+      <footer class="composer-wrap">
+        <div id="suggestions" class="suggestions"></div>
+        <form id="composer" class="composer" autocomplete="off">
+          <textarea
+            id="input"
+            rows="1"
+            maxlength="2000"
+            placeholder="Ask about Deadlock players, heroes or matches"
+            aria-label="Message"
+            required
+          ></textarea>
+          <button id="send" type="submit" class="primary">Send</button>
+        </form>
+      </footer>
+    </div>
+    <script src="/app.js"></script>
+  </body>
+</html>
