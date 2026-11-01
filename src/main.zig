@@ -1,8 +1,8 @@
 //! Totenschloss: a chat server over the Deadlock DuckLake data.
 
 const std = @import("std");
+const auth = @import("auth.zig");
 const config = @import("config.zig");
-const gateway = @import("gateway.zig");
 const llm = @import("llm.zig");
 const server = @import("server.zig");
 const session = @import("session.zig");
@@ -23,6 +23,9 @@ pub fn main() !void {
     };
 
     if (cfg.llm == null) log.warn("no INFERENCE_API_KEY or ANTHROPIC_API_KEY: chat is disabled, /sql still works", .{});
+    if (cfg.web_auth == null) log.warn("no ADMIN_PASSWORD: login is disabled, the site is open to anyone", .{});
+
+    const auth_state = try auth.State.init(allocator, cfg.web_auth, cfg.storage_dir);
 
     var app = server.App{
         .allocator = allocator,
@@ -34,17 +37,12 @@ pub fn main() !void {
             .auth = llm_cfg.auth,
         } else null,
         .active_chats = std.atomic.Value(u32).init(0),
+        .auth = auth_state,
     };
-    if (cfg.discord_bot_token) |token| {
-        const thread = try std.Thread.spawn(.{}, gateway.run, .{ &app, token });
-        thread.detach();
-        log.info("discord gateway starting", .{});
-    }
     try server.serve(&app);
 }
 
 test {
+    _ = @import("auth.zig");
     _ = @import("sql_guard.zig");
-    _ = @import("discord.zig");
-    _ = @import("gateway.zig");
 }

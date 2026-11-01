@@ -31,10 +31,6 @@ description = "Run the server on PORT (default 8080)"
 depends = ["fetch-duckdb"]
 run = "zig build run"
 
-[tasks.discord-register]
-description = "Register the /ask slash command with Discord (needs DISCORD_APPLICATION_ID and DISCORD_BOT_TOKEN)"
-run = "./scripts/register-discord-commands.sh"
-
 [tasks.docker]
 description = "Build the Docker image"
 run = "docker build -t totenschloss ."

@@ -7,14 +7,21 @@
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
-    <div class="app">
+    <main id="auth-view" class="auth-view hidden" aria-live="polite"></main>
+
+    <div id="app" class="app hidden">
       <header class="topbar">
         <div class="brand">
           <span class="sigil" aria-hidden="true">☠</span>
           <h1>Totenschloss</h1>
           <span class="tagline">Deadlock data, in conversation</span>
         </div>
-        <button id="new-chat" type="button" class="ghost">New chat</button>
+        <div class="topbar-actions">
+          <span id="current-user" class="current-user hidden"></span>
+          <button id="invites-button" type="button" class="ghost hidden">Invites</button>
+          <button id="logout-button" type="button" class="ghost hidden">Sign out</button>
+          <button id="new-chat" type="button" class="ghost">New chat</button>
+        </div>
       </header>
 
       <main id="log" class="log" aria-live="polite">
@@ -40,6 +47,8 @@
         </form>
       </footer>
     </div>
+
+    <dialog id="invites-dialog" class="dialog"></dialog>
     <script src="/app.js"></script>
   </body>
 </html>

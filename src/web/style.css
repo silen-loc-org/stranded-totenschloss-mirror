@@ -21,6 +21,10 @@
   box-sizing: border-box;
 }
 
+.hidden {
+  display: none !important;
+}
+
 html,
 body {
   height: 100%;
@@ -53,6 +57,22 @@ body {
   gap: 16px;
   padding: 16px 20px;
   border-bottom: 1px solid var(--line);
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.current-user {
+  color: var(--bone);
+  font: 13px/1 var(--mono);
+  max-width: 18ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .brand {
@@ -365,11 +385,257 @@ button.ghost {
   font-size: 13px;
 }
 
+/* Forms and dialogs */
+
+input,
+select {
+  width: 100%;
+  padding: 10px 12px;
+  font: 15px/1.4 var(--sans);
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  outline: none;
+}
+
+input:focus,
+select:focus {
+  border-color: var(--ember);
+  box-shadow: 0 0 0 3px var(--ember-soft);
+}
+
+input::placeholder {
+  color: #5f6270;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.form-error {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: rgba(224, 106, 93, 0.1);
+  border: 1px solid rgba(224, 106, 93, 0.35);
+  color: #f6c3bc;
+  font-size: 13px;
+}
+
+/* Auth screens */
+
+.auth-view {
+  min-height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 420px;
+  padding: 28px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+}
+
+.auth-sigil {
+  margin: 0;
+  text-align: center;
+  color: var(--ember);
+  font-size: 28px;
+}
+
+.auth-card h2 {
+  margin: 6px 0 4px;
+  text-align: center;
+  font-size: 22px;
+  letter-spacing: 0.04em;
+}
+
+.auth-subtitle {
+  margin: 0 0 20px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.auth-form button.primary {
+  width: 100%;
+  margin-top: 4px;
+}
+
+.auth-hint {
+  margin: 16px 0 0;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.auth-hint a {
+  color: var(--ember);
+}
+
+/* Invite dialog */
+
+.dialog {
+  width: min(640px, calc(100% - 32px));
+  max-height: min(82vh, 720px);
+  overflow: auto;
+  padding: 22px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 30px 90px rgba(0, 0, 0, 0.55);
+}
+
+.dialog::backdrop {
+  background: rgba(5, 6, 8, 0.72);
+}
+
+.dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.dialog-head h2 {
+  margin: 0;
+  font-size: 18px;
+  letter-spacing: 0.04em;
+}
+
+.dialog h3 {
+  margin: 22px 0 10px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.invite-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.invite-form .field {
+  max-width: 180px;
+}
+
+.invite-result {
+  padding: 12px;
+  background: var(--panel-raised);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.copy-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.invite-link {
+  flex: 1;
+  min-width: 0;
+  font: 12px/1.4 var(--mono);
+}
+
+.invite-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.invite-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: #101216;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.invite-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.invite-info .muted {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.badge {
+  align-self: flex-start;
+  padding: 2px 7px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+
+.badge.active {
+  color: var(--ember);
+  border-color: rgba(217, 154, 58, 0.4);
+  background: var(--ember-soft);
+}
+
+.badge.used {
+  color: #9fbf9a;
+  border-color: rgba(120, 180, 110, 0.35);
+}
+
 /* Small screens */
 
 @media (max-width: 600px) {
   .topbar {
     padding: 12px 14px;
+  }
+
+  .topbar-actions {
+    gap: 4px;
+  }
+
+  .current-user {
+    display: none;
+  }
+
+  .auth-view {
+    padding: 14px;
+  }
+
+  .auth-card {
+    padding: 22px;
   }
 
   .tagline {
