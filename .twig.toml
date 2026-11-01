@@ -1,0 +1,33 @@
+#:schema https://twig.silenlocatelli.ch/assets/twig.schema.json
+# Created with Twig
+# All configuration options are listed below, commented out with their defaults.
+
+# Files or folders to ignore in the file browser view.
+# Examples: "docs/temp", "skills/", "notes.txt"
+#ignore_for_view = []
+
+# Tabs to display. If empty or not present, all tabs are shown.
+#tabs = []
+
+# Whether the repository can be deleted from the UI.
+#deletable = false
+
+# Whether the repository is private (read operations require authentication).
+#private = false
+
+#[present]
+# Markdown files to include in the presentation view.
+#files = []
+
+#[paper]
+# Directory whose Markdown pages form the long-form Paper view.
+#dir = "paper"
+
+# Runnable scripts, shown in the Scripts tab. Each key inside [scripts]
+# names a group; nesting groups ([scripts.linux.maintenance]) builds the
+# hierarchy. The tab appears only when a group lists a script.
+#[scripts.linux]
+#name = "Linux"
+#scripts = [
+#    { name = "Install", path = "scripts/install.sh" },
+#]
