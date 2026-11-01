@@ -7,7 +7,9 @@ from read-only DuckDB queries against the DuckLake catalog at `data.deadlock-api
 Every query the model runs is shown under its reply.
 
 Stack: Zig server (std.http), DuckDB via its C API (in-memory, one database per request),
-vanilla JavaScript and CSS frontend embedded into the binary.
+vanilla JavaScript and CSS frontend embedded into the binary. The build links DuckDB and
+libstdc++ statically, so the result is one self-contained binary; only the system libc is
+dynamic, which DuckDB needs to load its `ducklake` and `httpfs` extensions.
 
 ## Run locally
 
@@ -17,8 +19,12 @@ mise run run                                # PORT defaults to 8080
 ```
 
 `mise.toml` pins the toolchain. The `postinstall` hook runs `scripts/fetch-duckdb.sh`, which
-downloads the DuckDB C library into `vendor/duckdb/` (skipped if already present). Tasks:
-`build`, `test`, `run`, `fetch-duckdb`, `docker`.
+downloads the DuckDB static archives and the libstdc++ archive into `vendor/duckdb/` (skipped if
+already present); nothing has to be installed system-wide. Tasks: `build`, `test`, `run`,
+`fetch-duckdb`, `docker`.
+
+Builds target the baseline x86-64 CPU by default, so a binary built on a new machine still runs
+on an older host. Override with `-Dcpu=native` only for a binary that stays on this machine.
 
 Open http://localhost:8080. Without an API key the chat is disabled, but `/sql` still works:
 

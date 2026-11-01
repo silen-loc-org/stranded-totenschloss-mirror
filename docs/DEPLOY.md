@@ -1,6 +1,6 @@
 # Deploying Totenschloss
 
-Totenschloss is one container: the Zig server, the DuckDB library, and the embedded web app.
+Totenschloss is one container: the Zig server with DuckDB linked in, and the embedded web app.
 It listens on port 80, serves `GET /up` for health checks, and keeps its state in `/storage`.
 Deploy it with [once](https://github.com/basecamp/once), or run the image with Docker directly.
 
@@ -39,6 +39,9 @@ over HTTPS (the request's `X-Forwarded-Proto: https` header also enables it auto
 ```sh
 docker build -t totenschloss:latest .
 ```
+
+The build compiles for baseline x86-64 and links DuckDB and libstdc++ into the binary, so the
+image carries no `libduckdb.so` and the binary also runs on hosts older than the build machine.
 
 To run it on any host that can pull images, push it to a registry:
 
