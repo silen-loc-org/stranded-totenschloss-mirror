@@ -1,6 +1,10 @@
 //! One request's view of the lake: a fresh in-memory DuckDB with the DuckLake
 //! catalog attached read-only. Nothing is shared between requests, so a bad query
 //! or a stuck connection cannot leak into the next one.
+//!
+//! The only process-wide piece is `Watchdog`: one long-lived thread that
+//! interrupts queries whose deadline passed. Requests register a stack-allocated
+//! entry with it instead of spawning a thread of their own.
 
 const std = @import("std");
 const duckdb = @import("duckdb.zig");
@@ -64,7 +68,8 @@ pub const Session = struct {
     }
 
     /// Runs one user- or model-written query after the guard and the statement-kind check.
-    /// Problems come back in `error_message`; only allocation failures are returned as errors.
+    /// Problems come back in `error_message`; only a broken watchdog or an allocation
+    /// failure is returned as an error.
     pub fn runQuery(self: *Session, allocator: std.mem.Allocator, sql: []const u8) !QueryOutput {
         if (try sql_guard.check(allocator, &self.connection, sql)) |reason| {
             return .{ .sql = sql, .error_message = reason };
@@ -84,11 +89,14 @@ pub const Session = struct {
             return .{ .sql = sql, .error_message = "only SELECT queries are allowed" };
         }
 
-        var watchdog = Watchdog{ .connection = &self.connection, .timeout_ms = self.timeout_ms };
-        const thread = try std.Thread.spawn(.{}, Watchdog.run, .{&watchdog});
+        // The watchdog interrupts this query if it overruns, so the request never
+        // blocks forever. Registration is dropped before the session can be closed.
+        try Watchdog.ensureRunning();
+        var deadline: Watchdog.Entry = undefined;
+        try Watchdog.register(&deadline, &self.connection, self.timeout_ms);
+        defer Watchdog.unregister(&deadline);
+
         var result = statement.execute();
-        watchdog.done.store(true, .release);
-        thread.join();
         defer result.deinit();
 
         if (!result.ok) {
@@ -129,24 +137,105 @@ pub const Session = struct {
     }
 };
 
-/// Interrupts a query that runs past the timeout. The query then fails with
-/// an interrupt error instead of holding the request open.
-const Watchdog = struct {
-    connection: *duckdb.Connection,
-    timeout_ms: u64,
-    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+/// Interrupts queries that run past their timeout. One supervisor thread watches
+/// every active query: `runQuery` registers a deadline before it calls DuckDB and
+/// unregisters afterwards.
+///
+/// It used to spawn a short-lived thread per query and join it, which made a
+/// failed `pthread_join` abort the whole server through std's `unreachable`.
+/// Registering a deadline instead keeps all thread lifecycle out of the request
+/// path: there is nothing to join, and a query cannot outlive its session
+/// because `unregister` blocks until an in-flight interrupt has finished.
+pub const Watchdog = struct {
+    pub const Entry = struct {
+        connection: *duckdb.Connection,
+        timeout_ns: u64,
+        start: std.time.Instant,
+        fired: bool = false,
+        next: ?*Entry = null,
+    };
 
-    const step_ms = 10;
+    var mutex: std.Thread.Mutex = .{};
+    var cond: std.Thread.Condition = .{};
+    var entries: ?*Entry = null;
+    var start_once = std.once(startSupervisor);
+    var start_error: ?anyerror = null;
 
-    fn run(self: *Watchdog) void {
-        var waited: u64 = 0;
-        while (waited < self.timeout_ms) : (waited += step_ms) {
-            if (self.done.load(.acquire)) return;
-            std.time.sleep(step_ms * std.time.ns_per_ms);
+    /// Starts the supervisor on first use. Its thread never exits and is never
+    /// joined; the process owns it for its whole lifetime.
+    pub fn ensureRunning() !void {
+        start_once.call();
+        if (start_error) |err| return err;
+    }
+
+    fn startSupervisor() void {
+        _ = std.Thread.spawn(.{}, supervise, .{}) catch |err| {
+            start_error = err;
+        };
+    }
+
+    /// Marks `entry` as running now with the given deadline. The entry must stay
+    /// alive, and in this list, until `unregister` is called.
+    pub fn register(entry: *Entry, connection: *duckdb.Connection, timeout_ms: u64) !void {
+        const now = try std.time.Instant.now();
+        mutex.lock();
+        defer mutex.unlock();
+        entry.* = .{
+            .connection = connection,
+            .timeout_ns = timeout_ms * std.time.ns_per_ms,
+            .start = now,
+            .next = entries,
+        };
+        entries = entry;
+        cond.signal();
+    }
+
+    /// Removes `entry` from the watch list. Returns only once the supervisor can
+    /// no longer touch the connection, so callers may close the session after it.
+    pub fn unregister(entry: *Entry) void {
+        mutex.lock();
+        defer mutex.unlock();
+        var slot = &entries;
+        while (slot.*) |current| {
+            if (current == entry) {
+                slot.* = current.next;
+                return;
+            }
+            slot = &current.next;
         }
-        if (!self.done.load(.acquire)) {
-            log.warn("query exceeded {d} ms, interrupting", .{self.timeout_ms});
-            self.connection.interrupt();
+    }
+
+    fn supervise() void {
+        mutex.lock();
+        defer mutex.unlock();
+        while (true) {
+            if (entries == null) {
+                cond.wait(&mutex);
+                continue;
+            }
+
+            const now = std.time.Instant.now() catch return;
+            var next_wakeup: u64 = std.math.maxInt(u64);
+            var cursor = entries;
+            while (cursor) |entry| : (cursor = entry.next) {
+                const elapsed = now.since(entry.start);
+                if (elapsed >= entry.timeout_ns) {
+                    if (!entry.fired) {
+                        entry.fired = true;
+                        log.warn("query exceeded {d} ms, interrupting", .{entry.timeout_ns / std.time.ns_per_ms});
+                        entry.connection.interrupt();
+                    }
+                } else {
+                    next_wakeup = @min(next_wakeup, entry.timeout_ns - elapsed);
+                }
+            }
+
+            if (next_wakeup == std.math.maxInt(u64)) {
+                // Everything here already timed out; wait for the next registration.
+                cond.wait(&mutex);
+            } else {
+                cond.timedWait(&mutex, next_wakeup) catch {};
+            }
         }
     }
 };
@@ -179,4 +268,23 @@ fn collect(allocator: std.mem.Allocator, sql: []const u8, result: *duckdb.Result
     }
 
     return .{ .sql = sql, .columns = columns, .rows = rows, .total_rows = total };
+}
+
+test "watchdog interrupts a query that passes its deadline" {
+    var database = try duckdb.Database.openMemory("/tmp", "/tmp");
+    defer database.close();
+    var connection = try duckdb.Connection.connect(&database);
+    defer connection.disconnect();
+
+    try Watchdog.ensureRunning();
+    var deadline: Watchdog.Entry = undefined;
+    try Watchdog.register(&deadline, &connection, 20);
+    defer Watchdog.unregister(&deadline);
+
+    // Long enough that the interrupt lands while it is still running.
+    var result = connection.query(
+        "SELECT sum(a.range * b.range) FROM range(20000000) a, range(40) b",
+    );
+    defer result.deinit();
+    try std.testing.expect(!result.ok);
 }

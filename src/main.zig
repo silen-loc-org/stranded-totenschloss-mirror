@@ -44,5 +44,6 @@ pub fn main() !void {
 
 test {
     _ = @import("auth.zig");
+    _ = @import("session.zig");
     _ = @import("sql_guard.zig");
 }
