@@ -19,12 +19,16 @@ RUN mkdir -p /opt/duckdb \
   | tar -xz -C /opt/duckdb
 
 WORKDIR /src
-COPY build.zig ./
+COPY build.zig build.zig.zon ./
 COPY src ./src
 RUN zig build -Doptimize=ReleaseSafe -Dduckdb-dir=/opt/duckdb --prefix /out
 
 # Runtime stage: the binary, libduckdb.so, and nothing else.
 FROM debian:bookworm-slim
+
+LABEL remote="silenloc/totenschloss" \
+      ino.deploy.server="https://ino.silenlocatelli.ch" \
+      ino.deploy.host="totenschloss.silenlocatelli.ch"
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates libcap2-bin \
