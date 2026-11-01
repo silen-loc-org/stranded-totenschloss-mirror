@@ -35,6 +35,17 @@ Tests: `mise run test`.
 Local values go in `.env` (git-ignored); `mise` loads it for every task. The full list of variables,
 with defaults and what each one is for, is in [docs/DEPLOY.md](docs/DEPLOY.md#environment).
 
+### Login and invites
+
+Set `ADMIN_PASSWORD` (and optionally `ADMIN_USERNAME`, default `admin`) to turn on login. Without it
+the site stays open to anyone, which is fine for a local trial.
+
+The admin signs in with those environment values. Admins can open **Invites**, create a single-use
+invite, and share the resulting `/signup?invite=…` link. The recipient picks a username and a password
+and is signed in. Accounts and invites are stored in `storage/auth.json`; passwords are PBKDF2 hashes
+with a random salt, and invite codes are stored only as SHA-256 hashes. Sessions are in memory, so a
+restart signs everyone out but keeps the accounts.
+
 ## Security
 
 User text is never spliced into SQL. Anything that reaches DuckDB goes through these layers:
@@ -54,9 +65,13 @@ User text is never spliced into SQL. Anything that reaches DuckDB goes through t
 The model only sees the schema and results it asks for. The API key is read once at startup
 and never sent to the browser.
 
+Web requests must also pass the login check when `ADMIN_PASSWORD` is set. Sessions use a random
+256-bit token in an `HttpOnly`, `SameSite=Lax` cookie; state-changing requests reject cross-site
+origins. Password checks use PBKDF2's deliberate cost, so brute-force attempts are expensive.
+
 ## Deploy
 
-See [docs/DEPLOY.md](docs/DEPLOY.md) for once and Docker deployment, and for connecting the Discord bot.
+See [docs/DEPLOY.md](docs/DEPLOY.md) for once and Docker deployment, and for configuring login and invites.
 
 ## Docker (summary)
 
@@ -70,14 +85,16 @@ The image meets the once requirements:
 - serves HTTP on port 80 (`PORT=80`)
 - `GET /up` returns `200 ok`
 - persistent data in `/storage` (the volume is included in backups)
-- no `SECRET_KEY_BASE`, SMTP or hostname configuration needed; pass `INFERENCE_API_KEY` (or `ANTHROPIC_API_KEY`) through `--env-file`; `.env` is never copied into the image
+- no `SECRET_KEY_BASE`, SMTP or hostname configuration needed; pass `INFERENCE_API_KEY` (or `ANTHROPIC_API_KEY`)
+  and `ADMIN_PASSWORD` through `--env-file`; `.env` is never copied into the image
 
 ## Layout
 
 ```
 .twig.toml          Twig view configuration (tabs, presentation, scripts)
 src/main.zig        entry point and startup
-src/server.zig      HTTP routes, admission control, chat endpoint
+src/server.zig      HTTP routes, admission control, chat and auth endpoints
+src/auth.zig        accounts, invites, password hashing and sessions
 src/chat.zig        agent loop: model <-> describe_tables / run_sql tools
 src/llm.zig         Anthropic Messages API client (tool use)
 src/session.zig     per-request DuckDB session: attach, lockdown, timeout, results

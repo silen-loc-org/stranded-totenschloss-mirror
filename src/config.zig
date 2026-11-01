@@ -10,6 +10,23 @@ pub const default_model = "claude-sonnet-5-5";
 
 pub const Auth = enum { x_api_key, bearer };
 
+/// Web login. The admin account comes from the environment; everyone else joins
+/// with a single-use invite created by an admin. Null disables login entirely.
+pub const WebAuth = struct {
+    admin_username: []const u8,
+    admin_password: []const u8,
+    /// How long a browser session stays valid.
+    session_ttl_s: u64,
+    /// Default lifetime of an invite.
+    invite_ttl_s: u64,
+    /// Mark the session cookie `Secure`. Also set automatically for HTTPS requests
+    /// arriving through a proxy that sends `X-Forwarded-Proto: https`.
+    cookie_secure: bool,
+};
+
+pub const default_admin_username = "admin";
+pub const default_ttl_hours = 7 * 24;
+
 /// The model provider the chat talks to. Null means chat is disabled and only `/sql` works.
 pub const Llm = struct {
     api_key: []const u8,
@@ -29,10 +46,8 @@ pub const Config = struct {
     /// HTTPS URL of the DuckLake catalog file.
     lake_catalog: []const u8,
     llm: ?Llm,
-    /// Hex-encoded Ed25519 key from the Discord developer portal. Null disables the bot.
-    discord_public_key: ?[]const u8,
-    /// Bot token for the Gateway connection. Null disables live message replies.
-    discord_bot_token: ?[]const u8,
+    /// Web login and signups. Null leaves the site open without a login.
+    web_auth: ?WebAuth,
     query_timeout_ms: u64,
     /// Chats (LLM or `/sql`) allowed at once. Extra requests get HTTP 429.
     max_concurrent_requests: u32,
@@ -58,17 +73,53 @@ pub fn load(allocator: std.mem.Allocator) !Config {
         .temp_dir = try std.fmt.allocPrintZ(allocator, "{s}/duckdb_tmp", .{storage_dir}),
         .lake_catalog = lake_catalog,
         .llm = try loadLlm(allocator),
-        .discord_public_key = try loadDiscordKey(allocator),
-        .discord_bot_token = optionalEnv(allocator, "DISCORD_BOT_TOKEN"),
+        .web_auth = try loadWebAuth(allocator),
         .query_timeout_ms = 30_000,
         .max_concurrent_requests = 4,
     };
 }
 
-fn loadDiscordKey(allocator: std.mem.Allocator) !?[]const u8 {
-    const key = optionalEnv(allocator, "DISCORD_PUBLIC_KEY") orelse return null;
-    if (key.len != 64) return error.InvalidDiscordPublicKey;
-    return key;
+/// `ADMIN_PASSWORD` turns on login. The admin account is not stored on disk: it is
+/// checked against the environment on every login, so rotating the password is a
+/// restart with a new value.
+fn loadWebAuth(allocator: std.mem.Allocator) !?WebAuth {
+    const password = optionalEnv(allocator, "ADMIN_PASSWORD") orelse return null;
+    if (password.len < 8 or password.len > 256) return error.InvalidAdminPassword;
+
+    const username = try envOr(allocator, "ADMIN_USERNAME", default_admin_username);
+    if (!validUsername(username)) return error.InvalidAdminUsername;
+
+    return .{
+        .admin_username = username,
+        .admin_password = password,
+        .session_ttl_s = try envHours(allocator, "SESSION_TTL_HOURS", default_ttl_hours) * 3600,
+        .invite_ttl_s = try envHours(allocator, "INVITE_TTL_HOURS", default_ttl_hours) * 3600,
+        .cookie_secure = try envBool(allocator, "COOKIE_SECURE"),
+    };
+}
+
+fn validUsername(name: []const u8) bool {
+    if (name.len < 3 or name.len > 32) return false;
+    for (name) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.') return false;
+    }
+    return true;
+}
+
+fn envHours(allocator: std.mem.Allocator, key: []const u8, default: u64) !u64 {
+    const raw = try envOr(allocator, key, "");
+    if (raw.len == 0) return default;
+    const hours = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidDuration;
+    if (hours == 0 or hours > 24 * 365) return error.InvalidDuration;
+    return hours;
+}
+
+fn envBool(allocator: std.mem.Allocator, key: []const u8) !bool {
+    const raw = optionalEnv(allocator, key) orelse return false;
+    return std.ascii.eqlIgnoreCase(raw, "1") or
+        std.ascii.eqlIgnoreCase(raw, "true") or
+        std.ascii.eqlIgnoreCase(raw, "yes") or
+        std.ascii.eqlIgnoreCase(raw, "on");
 }
 
 fn loadLlm(allocator: std.mem.Allocator) !?Llm {
