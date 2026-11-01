@@ -1,5 +1,7 @@
 # Totenschloss
 
+Repository hosted on Twig: <https://twig.silenlocatelli.ch/stranded/totenschloss>
+
 A chat server over the Deadlock data lake. Ask questions in plain English and get answers
 from read-only DuckDB queries against the DuckLake catalog at `data.deadlock-api.com`.
 Every query the model runs is shown under its reply.
@@ -73,6 +75,7 @@ The image meets the once requirements:
 ## Layout
 
 ```
+.twig.toml          Twig view configuration (tabs, presentation, scripts)
 src/main.zig        entry point and startup
 src/server.zig      HTTP routes, admission control, chat endpoint
 src/chat.zig        agent loop: model <-> describe_tables / run_sql tools
