@@ -8,12 +8,12 @@ _.file = ".env"
 zig = "0.14.1"
 
 [hooks]
-# Fetches the DuckDB C library into vendor/duckdb/ after `mise install`.
-# The script is idempotent: it exits early when the library is already present.
+# Fetches the DuckDB static archives and libstdc++ into vendor/duckdb/ after `mise install`.
+# The script is idempotent: it exits early when the files are already present.
 postinstall = "./scripts/fetch-duckdb.sh"
 
 [tasks.fetch-duckdb]
-description = "Download the DuckDB C library into vendor/duckdb/"
+description = "Download the DuckDB static archives into vendor/duckdb/"
 run = "./scripts/fetch-duckdb.sh"
 
 [tasks.build]

@@ -1,12 +1,18 @@
 const std = @import("std");
 
+/// The binary is built on one machine and run on another, so its code must not
+/// assume the builder's CPU. Zig defaults to the native CPU model, which emitted
+/// AVX-512 instructions in std (notably the CA-certificate parser) and crashed
+/// with SIGILL on hosts that lack them. Baseline is plain x86-64.
+const default_target: std.Target.Query = .{ .cpu_model = .baseline };
+
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    const target = b.standardTargetOptions(.{ .default_target = default_target });
     const optimize = b.standardOptimizeOption(.{});
     const duckdb_dir = b.option(
         []const u8,
         "duckdb-dir",
-        "Directory holding duckdb.h and libduckdb.so (see scripts/fetch-duckdb.sh)",
+        "Directory holding the DuckDB static archives (see scripts/fetch-duckdb.sh)",
     ) orelse "vendor/duckdb/v2.0.0";
 
     const exe = b.addExecutable(.{
@@ -33,6 +39,12 @@ pub fn build(b: *std.Build) void {
     b.step("test", "Run unit tests").dependOn(&run_tests.step);
 }
 
+/// Links the vendored DuckDB archives into the binary instead of linking a
+/// shared libduckdb.so. The archive order matters: libstdc++ first, then the
+/// engine, then the extension archives that plug into it.
+///
+/// libc stays dynamic on purpose: DuckDB loads the ducklake and httpfs
+/// extensions with dlopen, which a fully static binary cannot do.
 fn linkDuckDb(b: *std.Build, compile: *std.Build.Step.Compile, duckdb_dir: []const u8) void {
     const dir = if (std.fs.path.isAbsolute(duckdb_dir))
         std.Build.LazyPath{ .cwd_relative = duckdb_dir }
@@ -41,8 +53,19 @@ fn linkDuckDb(b: *std.Build, compile: *std.Build.Step.Compile, duckdb_dir: []con
 
     compile.linkLibC();
     compile.addIncludePath(dir);
-    compile.addLibraryPath(dir);
-    compile.linkSystemLibrary("duckdb");
-    // Lets the binary find libduckdb.so next to where it was built.
-    compile.addRPath(dir);
+
+    const archives = [_][]const u8{
+        "libstdc++.a",
+        "libduckdb_static.a",
+        "libcore_functions_extension.a",
+        "libjson_extension.a",
+        "libparquet_extension.a",
+        "libicu_extension.a",
+        "libduckdb_httplib.a",
+        "libduckdb_loadable_extensions.a",
+    };
+    for (archives) |archive| compile.addObjectFile(dir.path(b, archive));
+
+    // The C++ runtime needs an unwinder; Zig ships libunwind for the target.
+    compile.linkSystemLibrary("unwind");
 }

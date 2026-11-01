@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
 
-# Build stage: Zig compiler plus the DuckDB C library, then a release binary.
+# Build stage: Zig compiler, then the vendored DuckDB static archives. Everything
+# C and C++ is linked into the binary, so the runtime image needs neither
+# libduckdb.so nor a C++ toolchain.
 FROM debian:bookworm-slim AS build
 
 ARG ZIG_VERSION=0.14.1
@@ -14,16 +16,14 @@ RUN curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${Z
   | tar -xJ -C /opt \
  && ln -s "/opt/zig-x86_64-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig
 
-RUN mkdir -p /opt/duckdb \
- && curl -fsSL "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb-shared-libs-linux-amd64.tar.gz" \
-  | tar -xz -C /opt/duckdb
-
 WORKDIR /src
 COPY build.zig build.zig.zon ./
+COPY scripts ./scripts
 COPY src ./src
-RUN zig build -Doptimize=ReleaseSafe -Dduckdb-dir=/opt/duckdb --prefix /out
+RUN DUCKDB_VERSION="${DUCKDB_VERSION}" ./scripts/fetch-duckdb.sh \
+ && zig build -Doptimize=ReleaseSafe --prefix /out
 
-# Runtime stage: the binary, libduckdb.so, and nothing else.
+# Runtime stage: the single binary and a CA bundle, nothing else.
 FROM debian:bookworm-slim
 
 LABEL remote="silenloc/totenschloss" \
@@ -34,8 +34,6 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates libcap2-bin \
  && rm -rf /var/lib/apt/lists/*
 
-COPY --from=build /opt/duckdb/libduckdb.so /usr/local/lib/libduckdb.so
-RUN ldconfig
 COPY --from=build /out/bin/totenschloss /usr/local/bin/totenschloss
 
 # Listen on port 80 without root. Persistent data (DuckDB extension cache, spill files) lives in /storage.

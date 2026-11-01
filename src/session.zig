@@ -22,7 +22,9 @@ pub const QueryOutput = struct {
 };
 
 /// Downloads the DuckLake and httpfs extensions into the extension cache once at
-/// startup, so per-request LOAD calls never touch the network for them.
+/// startup, so per-request LOAD calls never touch the network for them. The
+/// extensions DuckDB normally bundles (core_functions, json, parquet, icu) are
+/// linked into the binary, so only these two are fetched.
 pub fn installExtensions(cfg: *const Config) !void {
     var database = try duckdb.Database.openMemory(cfg.extension_dir, cfg.temp_dir);
     defer database.close();

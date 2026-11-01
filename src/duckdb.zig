@@ -8,9 +8,55 @@ pub const c = @cImport({
     @cInclude("duckdb.h");
 });
 
+const static_extension = @cImport({
+    @cInclude("duckdb_static_extension.h");
+});
+
 const log = std.log.scoped(.duckdb);
 
 pub const Error = error{DuckDbFailed};
+
+const Descriptor = [*c]static_extension.struct_duckdb_extension_descriptor;
+
+// DuckDB's static archives ship the extensions that normally live inside
+// libduckdb.so, but they have to be registered by hand. The symbols are defined
+// by lib<name>_extension.a (see build.zig).
+extern fn duckdb_extension_core_functions_describe(descriptor: Descriptor) c_int;
+extern fn duckdb_extension_json_describe(descriptor: Descriptor) c_int;
+extern fn duckdb_extension_parquet_describe(descriptor: Descriptor) c_int;
+extern fn duckdb_extension_icu_describe(descriptor: Descriptor) c_int;
+extern fn duckdb_extension_httplib_describe(descriptor: Descriptor) c_int;
+extern fn duckdb_extension_loadable_extensions_describe(descriptor: Descriptor) c_int;
+
+/// DuckDB's vendored httplib calls res_init() before opening a socket. glibc no
+/// longer exports the public alias, but __res_init is the same function.
+extern fn __res_init() c_int;
+export fn res_init() c_int {
+    return __res_init();
+}
+
+/// Registration is process-wide and has to happen before the first database is
+/// opened, so it runs through `std.once` to keep request threads from racing.
+var register_static_extensions = std.once(registerStaticExtensions);
+
+fn registerStaticExtensions() void {
+    // core_functions, json, parquet and icu are part of the DuckDB library we
+    // replaced; httplib and loadable_extensions make INSTALL/LOAD work for the
+    // ducklake and httpfs extensions that are still downloaded at runtime.
+    const describes = [_]*const fn (Descriptor) callconv(.c) c_int{
+        &duckdb_extension_core_functions_describe,
+        &duckdb_extension_json_describe,
+        &duckdb_extension_parquet_describe,
+        &duckdb_extension_icu_describe,
+        &duckdb_extension_httplib_describe,
+        &duckdb_extension_loadable_extensions_describe,
+    };
+    for (describes) |describe| {
+        if (static_extension.duckdb_register_static_extension(describe) != 0) {
+            log.err("could not register a built-in DuckDB extension", .{});
+        }
+    }
+}
 
 pub const Database = struct {
     handle: c.duckdb_database,
@@ -18,6 +64,8 @@ pub const Database = struct {
     /// Opens a private in-memory database. DuckDB keeps extensions and spill
     /// files under the given directories, so nothing lands in the working dir.
     pub fn openMemory(extension_dir: [:0]const u8, temp_dir: [:0]const u8) Error!Database {
+        register_static_extensions.call();
+
         var config: c.duckdb_config = null;
         if (c.duckdb_create_config(&config) != c.DuckDBSuccess) return error.DuckDbFailed;
         defer c.duckdb_destroy_config(&config);
