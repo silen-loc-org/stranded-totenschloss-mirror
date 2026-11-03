@@ -213,30 +213,49 @@ code {
   border-bottom: 1px solid var(--line);
 }
 
-/* In a chat reply the lookups start collapsed and read as a quiet link. */
-.query.chat-data:not([open]) {
-  border: 0;
-  background: none;
+/* In a chat reply the table is visible, while SQL and extra rows expand on demand. */
+.chat-data {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
 }
 
-.query.chat-data:not([open]) summary {
-  display: inline-block;
-  padding: 2px 0;
-  background: none;
-  color: var(--muted);
-  font-size: 12px;
-  text-decoration: underline dotted;
+.chat-data .lookup {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  overflow: hidden;
 }
 
-.query.chat-data:not([open]) summary:hover {
-  color: var(--bone);
+.chat-data tbody tr.extra {
+  display: none;
 }
 
-.query .lookup + .lookup {
+.chat-data .lookup.expanded tbody tr.extra {
+  display: table-row;
+}
+
+.query-more {
   border-top: 1px solid var(--line);
 }
 
-.query .sql {
+.query-more summary {
+  cursor: pointer;
+  padding: 8px 12px;
+  color: var(--muted);
+  font-size: 12px;
+  user-select: none;
+}
+
+.query-more summary:hover {
+  color: var(--bone);
+}
+
+.query-more[open] summary {
+  border-bottom: 1px solid var(--line);
+}
+
+.sql {
   margin: 0;
   padding: 10px 12px;
   font: 13px/1.5 var(--mono);

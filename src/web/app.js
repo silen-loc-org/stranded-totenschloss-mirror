@@ -409,7 +409,9 @@
     return message;
   }
 
-  function renderTable(query) {
+  const PREVIEW_ROWS = 10;
+
+  function renderTable(query, preview) {
     const wrap = el("div", "table-wrap");
     const table = el("table");
 
@@ -419,8 +421,9 @@
     head.append(headRow);
 
     const body = el("tbody");
-    query.rows.forEach((row) => {
+    query.rows.forEach((row, index) => {
       const tr = el("tr");
+      if (preview && index >= preview) tr.className = "extra";
       row.forEach((cell) => {
         tr.append(cell === null ? el("td", "null", "NULL") : el("td", null, cell));
       });
@@ -429,7 +432,11 @@
 
     table.append(head, body);
     wrap.append(table);
-    if (query.total_rows > query.rows.length) {
+
+    if (preview && query.rows.length > preview) {
+      const note = el("p", "note preview-note", `Showing ${preview} of ${query.rows.length} rows`);
+      wrap.append(note);
+    } else if (query.total_rows > query.rows.length) {
       wrap.append(el("p", "note", `Showing ${query.rows.length} of ${query.total_rows} rows`));
     }
     return wrap;
@@ -454,20 +461,36 @@
     return details;
   }
 
-  // The reply itself should read like a conversation. The lookups that produced it stay
-  // behind one collapsed link, so SQL and column names never sit in the answer by default.
+  // The reply itself should read like a conversation. The result stays visible, but
+  // only the first rows: SQL and the rest of the rows wait behind one quiet expander.
   function renderData(queries) {
     const usable = queries.filter((query) => !query.error_message && query.columns.length > 0);
     if (usable.length === 0) return null;
 
-    const details = el("details", "query chat-data");
-    details.append(el("summary", null, "See the data behind this answer"));
+    const panel = el("div", "chat-data");
     usable.forEach((query) => {
-      const body = el("div", "lookup");
-      body.append(el("pre", "sql", query.sql), renderTable(query));
-      details.append(body);
+      const lookup = el("div", "lookup");
+      const table = renderTable(query, PREVIEW_ROWS);
+      lookup.append(table);
+
+      const hidden = query.rows.length - PREVIEW_ROWS;
+      const details = el("details", "query-more");
+      details.append(
+        el("summary", null, hidden > 0 ? `Show SQL and ${hidden} more rows` : "Show SQL"),
+        el("pre", "sql", query.sql),
+      );
+      details.addEventListener("toggle", () => {
+        lookup.classList.toggle("expanded", details.open);
+        const note = table.querySelector(".preview-note");
+        if (!note) return;
+        note.textContent = details.open
+          ? `Showing ${query.rows.length} of ${query.total_rows} rows`
+          : `Showing ${PREVIEW_ROWS} of ${query.rows.length} rows`;
+      });
+      lookup.append(details);
+      panel.append(lookup);
     });
-    return details;
+    return panel;
   }
 
   async function send(text) {
