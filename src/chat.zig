@@ -62,7 +62,18 @@ pub fn answer(
 ) !Answer {
     var sess = try session.Session.open(allocator, cfg);
     defer sess.deinit();
+    return converse(allocator, model, &sess, history, question);
+}
 
+/// The agent loop, with the model and the tool session left generic so tests can
+/// supply fakes instead of a network model and a real lake.
+fn converse(
+    allocator: std.mem.Allocator,
+    model: anytype,
+    sess: anytype,
+    history: []const Message,
+    question: []const u8,
+) !Answer {
     var conversation = std.ArrayList([]const u8).init(allocator);
     for (history) |turn| {
         try conversation.append(try std.json.stringifyAlloc(allocator, turn, .{}));
@@ -85,7 +96,7 @@ pub fn answer(
         try writer.writeAll("{\"role\":\"user\",\"content\":[");
         for (reply.tool_uses, 0..) |tool_use, index| {
             if (index > 0) try writer.writeByte(',');
-            const outcome = try runTool(allocator, &sess, tool_use, &queries);
+            const outcome = try runTool(allocator, sess, tool_use, &queries);
             try writer.writeAll("{\"type\":\"tool_result\",\"tool_use_id\":");
             try std.json.stringify(tool_use.id, .{}, writer);
             try writer.writeAll(",\"content\":");
@@ -111,7 +122,7 @@ const ToolOutcome = struct {
 
 fn runTool(
     allocator: std.mem.Allocator,
-    sess: *session.Session,
+    sess: anytype,
     tool_use: llm.ToolUse,
     queries: *std.ArrayList(session.QueryOutput),
 ) !ToolOutcome {
@@ -168,4 +179,303 @@ fn formatForModel(allocator: std.mem.Allocator, output: session.QueryOutput) ![]
         try writer.print("({d} rows)\n", .{output.total_rows});
     }
     return out.items;
+}
+
+const testing = std.testing;
+
+test "formatForModel renders a pipe table with NULLs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const rows = [_][]const ?[]const u8{
+        &.{ "Abrams", "12", null },
+        &.{ "Bebop", "3", "mvp" },
+    };
+    const text = try formatForModel(arena.allocator(), .{
+        .sql = "SELECT hero, games, note FROM somewhere",
+        .columns = &.{ "hero", "games", "note" },
+        .rows = rows[0..],
+        .total_rows = 2,
+    });
+    try testing.expectEqualStrings(
+        "hero | games | note\nAbrams | 12 | NULL\nBebop | 3 | mvp\n(2 rows)\n",
+        text,
+    );
+}
+
+test "formatForModel truncates long cells and caps the rows shown" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const long = "x" ** (max_cell_chars + 10);
+    const long_rows = [_][]const ?[]const u8{&.{long}};
+    const truncated = try formatForModel(a, .{
+        .sql = "SELECT note",
+        .columns = &.{"note"},
+        .rows = long_rows[0..],
+        .total_rows = 1,
+    });
+    try testing.expect(std.mem.indexOf(u8, truncated, "x" ** max_cell_chars) != null);
+    try testing.expect(std.mem.indexOf(u8, truncated, "x" ** (max_cell_chars + 1)) == null);
+
+    var cells = [_]?[]const u8{"value"};
+    var many_rows: [max_rows_for_model + 10][]const ?[]const u8 = undefined;
+    for (&many_rows) |*row| row.* = &cells;
+    const capped = try formatForModel(a, .{
+        .sql = "SELECT value FROM many",
+        .columns = &.{"value"},
+        .rows = many_rows[0..],
+        .total_rows = max_rows_for_model + 10,
+    });
+    const note = try std.fmt.allocPrint(
+        a,
+        "({d} rows in total, showing the first {d})\n",
+        .{ max_rows_for_model + 10, max_rows_for_model },
+    );
+    try testing.expect(std.mem.endsWith(u8, capped, note));
+
+    // One header line, the capped body, and the note.
+    var lines = std.mem.splitScalar(u8, std.mem.trimRight(u8, capped, "\n"), '\n');
+    var line_count: usize = 0;
+    while (lines.next()) |_| line_count += 1;
+    try testing.expectEqual(max_rows_for_model + 2, line_count);
+}
+
+test "formatForModel handles a query with no rows" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const text = try formatForModel(arena.allocator(), .{
+        .sql = "SELECT 1 WHERE false",
+        .columns = &.{"answer"},
+        .rows = &.{},
+        .total_rows = 0,
+    });
+    try testing.expectEqualStrings("answer\n(0 rows)\n", text);
+}
+
+test "sqlArgument only accepts a non-empty string parameter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var object = std.json.ObjectMap.init(a);
+    try object.put("sql", .{ .string = "SELECT 1" });
+    try testing.expectEqualStrings("SELECT 1", sqlArgument(.{ .object = object }).?);
+
+    object.put("sql", .{ .string = "  \n\t " }) catch unreachable;
+    try testing.expect(sqlArgument(.{ .object = object }) == null);
+
+    object.put("sql", .{ .integer = 1 }) catch unreachable;
+    try testing.expect(sqlArgument(.{ .object = object }) == null);
+
+    const empty = std.json.ObjectMap.init(a);
+    try testing.expect(sqlArgument(.{ .object = empty }) == null);
+    try testing.expect(sqlArgument(.null) == null);
+    try testing.expect(sqlArgument(.{ .string = "SELECT 1" }) == null);
+}
+
+// ---- Agent loop tests, with a fake model and a fake lake session -------------
+
+const FakeModel = struct {
+    replies: []const llm.Reply,
+    index: usize = 0,
+    calls: usize = 0,
+    last_count: usize = 0,
+    last_message: []const u8 = "",
+
+    fn complete(
+        self: *FakeModel,
+        allocator: std.mem.Allocator,
+        system: []const u8,
+        tool_definitions: []const u8,
+        messages: []const []const u8,
+    ) !llm.Reply {
+        _ = allocator;
+        _ = system;
+        _ = tool_definitions;
+        self.calls += 1;
+        self.last_count = messages.len;
+        self.last_message = messages[messages.len - 1];
+        const reply = self.replies[@min(self.index, self.replies.len - 1)];
+        if (self.index < self.replies.len) self.index += 1;
+        return reply;
+    }
+};
+
+const FakeSession = struct {
+    describe_calls: usize = 0,
+    query_calls: usize = 0,
+    last_sql: []const u8 = "",
+    output: session.QueryOutput = .{ .sql = "" },
+
+    fn describe(self: *FakeSession, allocator: std.mem.Allocator) ![]const u8 {
+        _ = allocator;
+        self.describe_calls += 1;
+        return "lake.heroes (id INTEGER)";
+    }
+
+    fn runQuery(self: *FakeSession, allocator: std.mem.Allocator, sql: []const u8) !session.QueryOutput {
+        _ = allocator;
+        self.query_calls += 1;
+        self.last_sql = sql;
+        var output = self.output;
+        output.sql = sql;
+        return output;
+    }
+};
+
+fn textReply(allocator: std.mem.Allocator, text: []const u8) !llm.Reply {
+    return .{
+        .content = try std.json.parseFromSliceLeaky(std.json.Value, allocator, "[]", .{}),
+        .text = text,
+        .tool_uses = &.{},
+    };
+}
+
+fn toolReply(
+    allocator: std.mem.Allocator,
+    id: []const u8,
+    name: []const u8,
+    input_json: []const u8,
+) !llm.Reply {
+    const uses = try allocator.alloc(llm.ToolUse, 1);
+    uses[0] = .{
+        .id = id,
+        .name = name,
+        .input = try std.json.parseFromSliceLeaky(std.json.Value, allocator, input_json, .{}),
+    };
+    return .{
+        .content = try std.json.parseFromSliceLeaky(std.json.Value, allocator, "[]", .{}),
+        .text = "",
+        .tool_uses = uses,
+    };
+}
+
+fn userMessageText(allocator: std.mem.Allocator, message: []const u8) ![]const u8 {
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, allocator, message, .{});
+    return value.object.get("content").?.string;
+}
+
+test "converse answers a plain question without opening the lake session" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const history = [_]Message{
+        .{ .role = "user", .content = "hello" },
+        .{ .role = "assistant", .content = "hi, ask me about Deadlock" },
+    };
+    var model = FakeModel{ .replies = &.{try textReply(a, "42 players.")} };
+    var sess = FakeSession{};
+
+    const result = try converse(a, &model, &sess, &history, "how many players?");
+    try testing.expectEqualStrings("42 players.", result.text);
+    try testing.expectEqual(@as(usize, 0), result.queries.len);
+    try testing.expectEqual(@as(usize, 1), model.calls);
+    try testing.expectEqual(@as(usize, 3), model.last_count);
+    try testing.expectEqual(@as(usize, 0), sess.query_calls);
+    try testing.expectEqualStrings("how many players?", try userMessageText(a, model.last_message));
+}
+
+test "converse runs run_sql and feeds the formatted rows back to the model" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var sess = FakeSession{ .output = .{
+        .sql = "",
+        .columns = &.{"n"},
+        .rows = &.{&.{"1"}},
+        .total_rows = 1,
+    } };
+    var model = FakeModel{ .replies = &.{
+        try toolReply(a, "toolu_1", "run_sql", "{\"sql\":\"SELECT 1 AS n\"}"),
+        try textReply(a, "There is one row."),
+    } };
+
+    const result = try converse(a, &model, &sess, &.{}, "how many?");
+    try testing.expectEqualStrings("There is one row.", result.text);
+    try testing.expectEqual(@as(usize, 1), result.queries.len);
+    try testing.expectEqual(@as(usize, 1), sess.query_calls);
+    try testing.expectEqualStrings("SELECT 1 AS n", sess.last_sql);
+    try testing.expect(std.mem.indexOf(u8, model.last_message, "tool_result") != null);
+    try testing.expect(std.mem.indexOf(u8, model.last_message, "toolu_1") != null);
+    try testing.expect(std.mem.indexOf(u8, model.last_message, "n\n1\n(1 rows)") != null);
+    try testing.expectEqual(@as(usize, 2), model.calls);
+}
+
+test "converse dispatches describe_tables" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var sess = FakeSession{};
+    var model = FakeModel{ .replies = &.{
+        try toolReply(a, "toolu_2", "describe_tables", "{}"),
+        try textReply(a, "Here is what I can look up."),
+    } };
+
+    const result = try converse(a, &model, &sess, &.{}, "what tables are there?");
+    try testing.expectEqualStrings("Here is what I can look up.", result.text);
+    try testing.expectEqual(@as(usize, 1), sess.describe_calls);
+    try testing.expectEqual(@as(usize, 0), sess.query_calls);
+    try testing.expect(std.mem.indexOf(u8, model.last_message, "lake.heroes") != null);
+}
+
+test "converse reports unknown tools and missing sql as tool errors" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var sess = FakeSession{};
+    var unknown = FakeModel{ .replies = &.{
+        try toolReply(a, "toolu_3", "drop_everything", "{}"),
+        try textReply(a, "I cannot do that."),
+    } };
+    _ = try converse(a, &unknown, &sess, &.{}, "drop the database");
+    try testing.expect(std.mem.indexOf(u8, unknown.last_message, "unknown tool") != null);
+    try testing.expect(std.mem.indexOf(u8, unknown.last_message, "is_error") != null);
+
+    var blank = FakeModel{ .replies = &.{
+        try toolReply(a, "toolu_4", "run_sql", "{\"sql\":\"   \"}"),
+        try textReply(a, "I need a real query."),
+    } };
+    _ = try converse(a, &blank, &sess, &.{}, "run something");
+    try testing.expect(std.mem.indexOf(u8, blank.last_message, "run_sql needs") != null);
+    try testing.expectEqual(@as(usize, 0), sess.query_calls);
+}
+
+test "converse passes a sql error back as an error tool result" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var sess = FakeSession{ .output = .{ .sql = "", .error_message = "no such column: nope" } };
+    var model = FakeModel{ .replies = &.{
+        try toolReply(a, "toolu_5", "run_sql", "{\"sql\":\"SELECT nope\"}"),
+        try textReply(a, "That column does not exist."),
+    } };
+
+    const result = try converse(a, &model, &sess, &.{}, "look up nope");
+    try testing.expectEqualStrings("That column does not exist.", result.text);
+    try testing.expectEqual(@as(usize, 1), result.queries.len);
+    try testing.expect(std.mem.indexOf(u8, model.last_message, "no such column") != null);
+    try testing.expect(std.mem.indexOf(u8, model.last_message, "is_error") != null);
+}
+
+test "converse stops at the step limit and keeps the queries so far" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var sess = FakeSession{};
+    var model = FakeModel{ .replies = &.{
+        try toolReply(a, "toolu_6", "run_sql", "{\"sql\":\"SELECT 1\"}"),
+    } };
+
+    const result = try converse(a, &model, &sess, &.{}, "loop forever");
+    try testing.expect(std.mem.indexOf(u8, result.text, "step limit") != null);
+    try testing.expectEqual(@as(usize, max_steps), model.calls);
+    try testing.expectEqual(max_steps, result.queries.len);
 }

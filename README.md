@@ -4,7 +4,7 @@ Repository hosted on Twig: <https://twig.silenlocatelli.ch/stranded/totenschloss
 
 A chat server over the Deadlock data lake. Ask questions in plain English and get answers
 from read-only DuckDB queries against the DuckLake catalog at `data.deadlock-api.com`.
-Every query the model runs is shown under its reply.
+Every lookup behind a reply is one click away under its "See the data" link.
 
 Stack: Zig server (std.http), DuckDB via its C API (in-memory, one database per request),
 vanilla JavaScript and CSS frontend embedded into the binary. The build links DuckDB and

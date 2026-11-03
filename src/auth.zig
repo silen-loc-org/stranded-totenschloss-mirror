@@ -121,9 +121,10 @@ pub const Store = struct {
 
     pub fn init(allocator: std.mem.Allocator, auth_config: ?config.WebAuth, storage_dir: []const u8) !Store {
         const path = try std.fs.path.join(allocator, &.{ storage_dir, "auth.json" });
-        errdefer allocator.free(path);
-        const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
-        errdefer allocator.free(tmp_path);
+        const tmp_path = std.fmt.allocPrint(allocator, "{s}.tmp", .{path}) catch |err| {
+            allocator.free(path);
+            return err;
+        };
 
         var store = Store{
             .allocator = allocator,
@@ -735,4 +736,169 @@ test "expired and revoked invites are rejected" {
         error.InvalidInvite,
         state.store.signupWithInvite(revoked.code, "revoked-player", "hunter2!!"),
     );
+}
+
+fn freeInviteViews(allocator: std.mem.Allocator, views: []InviteView) void {
+    for (views) |view| {
+        allocator.free(view.id);
+        allocator.free(view.created_by);
+        if (view.used_by) |used_by| allocator.free(used_by);
+    }
+    allocator.free(views);
+}
+
+test "validation boundaries" {
+    try std.testing.expect(!validateUsername("ab"));
+    try std.testing.expect(validateUsername("abc"));
+    try std.testing.expect(validateUsername("a" ** 32));
+    try std.testing.expect(!validateUsername("a" ** 33));
+    try std.testing.expect(validateUsername("a.b-c_9"));
+    try std.testing.expect(validatePassword("12345678"));
+    try std.testing.expect(!validatePassword("1234567"));
+    try std.testing.expect(validatePassword("x" ** 128));
+    try std.testing.expect(!validatePassword("x" ** 129));
+}
+
+test "sessions expire and are pruned" {
+    const allocator = std.testing.allocator;
+    var sessions = Sessions.init(allocator);
+    defer sessions.deinit();
+
+    const principal = Principal{ .username = "player-one", .is_admin = false };
+    const expired = try sessions.create(0, principal);
+    try std.testing.expect((try sessions.get(allocator, expired)) == null);
+    try std.testing.expectEqual(@as(usize, 0), sessions.entries.count());
+
+    const live = try sessions.create(3600, principal);
+    const found = (try sessions.get(allocator, live)).?;
+    defer allocator.free(found.username);
+    try std.testing.expectEqualStrings("player-one", found.username);
+    try std.testing.expect(!found.is_admin);
+
+    // Creating a session prunes the entries that expired in the meantime.
+    const second = try sessions.create(0, principal);
+    try std.testing.expect((try sessions.get(allocator, second)) == null);
+    sessions.destroy(live);
+    try std.testing.expectEqual(@as(usize, 0), sessions.entries.count());
+    sessions.destroy("never-issued");
+}
+
+test "revoking unknown and used invites fails" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const storage_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(storage_dir);
+
+    var store = try Store.init(allocator, null, storage_dir);
+    defer store.deinit();
+
+    try std.testing.expectError(error.UnknownInvite, store.revokeInvite("missing"));
+    try std.testing.expectError(error.UnknownInvite, store.revokeInvite(""));
+
+    const invite = try store.createInvite(allocator, "admin", 3600);
+    defer allocator.free(invite.id);
+    defer allocator.free(invite.code);
+    _ = try store.signupWithInvite(invite.code, "player-one", "hunter2!!");
+    try std.testing.expectError(error.InviteUsed, store.revokeInvite(invite.id));
+}
+
+test "the invite list reports expired invites" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const storage_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(storage_dir);
+
+    var store = try Store.init(allocator, null, storage_dir);
+    defer store.deinit();
+
+    const invite = try store.createInvite(allocator, "admin", 0);
+    defer allocator.free(invite.id);
+    defer allocator.free(invite.code);
+
+    const views = try store.listInvites(allocator);
+    defer freeInviteViews(allocator, views);
+    try std.testing.expectEqual(@as(usize, 1), views.len);
+    try std.testing.expectEqualStrings("expired", views[0].status);
+    try std.testing.expectEqualStrings("admin", views[0].created_by);
+    try std.testing.expect(views[0].used_by == null);
+}
+
+test "signup trims the username and invite code, and admin names are case-insensitive" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const storage_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(storage_dir);
+
+    const auth_config = config.WebAuth{
+        .admin_username = "admin",
+        .admin_password = "correct horse battery",
+        .session_ttl_s = 3600,
+        .invite_ttl_s = 3600,
+        .cookie_secure = false,
+    };
+    var store = try Store.init(allocator, auth_config, storage_dir);
+    defer store.deinit();
+
+    const admin = (try store.authenticate("ADMIN", "correct horse battery")).?;
+    try std.testing.expect(admin.is_admin);
+    try std.testing.expectEqualStrings("admin", admin.username);
+
+    const invite = try store.createInvite(allocator, "admin", 3600);
+    defer allocator.free(invite.id);
+    defer allocator.free(invite.code);
+    const padded_code = try std.fmt.allocPrint(allocator, "  {s}  ", .{invite.code});
+    defer allocator.free(padded_code);
+    const player = try store.signupWithInvite(padded_code, "  player-one  ", "hunter2!!");
+    try std.testing.expectEqualStrings("player-one", player.username);
+
+    // The plaintext password and invite code never reach the file.
+    const body = try std.fs.cwd().readFileAlloc(allocator, store.path, max_auth_file_bytes);
+    defer allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "hunter2!!") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, invite.code) == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "player-one") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, invite.id) != null);
+}
+
+test "a corrupt auth file is rejected instead of trusted" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const storage_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(storage_dir);
+
+    var store = try Store.init(allocator, null, storage_dir);
+    defer store.deinit();
+
+    try tmp.dir.writeFile(.{ .sub_path = "auth.json", .data = "not json" });
+    try std.testing.expectError(error.InvalidAuthFile, store.load());
+
+    try tmp.dir.writeFile(.{
+        .sub_path = "auth.json",
+        .data = "{\"version\":1,\"users\":[{\"username\":\"x\",\"salt\":\"00\",\"hash\":\"00\"}]}",
+    });
+    try std.testing.expectError(error.InvalidAuthFile, store.load());
+}
+
+test "an empty auth file is treated as a fresh store" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const storage_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(storage_dir);
+
+    try tmp.dir.writeFile(.{ .sub_path = "auth.json", .data = "  \n" });
+    var state = try State.init(allocator, null, storage_dir);
+    defer state.deinit();
+    try std.testing.expect(!state.enabled());
+    try std.testing.expect(state.store.users.items.len == 0);
+    try std.testing.expect((try state.store.authenticate("nobody", "hunter2!!")) == null);
 }

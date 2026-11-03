@@ -48,12 +48,27 @@ pub fn serve(app: *App) !void {
     var listener = try address.listen(.{ .reuse_address = true });
     defer listener.deinit();
     log.info("listening on http://0.0.0.0:{d}", .{app.config.port});
+    acceptLoop(app, &listener, null);
+}
 
+/// Accepts connections until `stop` is set. `serve` passes null and loops for the
+/// process lifetime; tests pass a flag so they can run a real listener in a thread
+/// and shut it down again.
+fn acceptLoop(app: *App, listener: *std.net.Server, stop: ?*const std.atomic.Value(bool)) void {
     while (true) {
         const connection = listener.accept() catch |err| {
+            if (stop) |flag| {
+                if (flag.load(.acquire)) return;
+            }
             log.warn("accept failed: {s}", .{@errorName(err)});
             continue;
         };
+        if (stop) |flag| {
+            if (flag.load(.acquire)) {
+                connection.stream.close();
+                return;
+            }
+        }
         const thread = std.Thread.spawn(.{}, handleConnection, .{ app, connection }) catch |err| {
             log.warn("spawn failed: {s}", .{@errorName(err)});
             connection.stream.close();
@@ -352,23 +367,27 @@ fn currentPrincipal(app: *App, allocator: std.mem.Allocator, request: *std.http.
 
 fn sessionCookie(app: *App, allocator: std.mem.Allocator, request: *std.http.Server.Request, token: []const u8) ![]const u8 {
     const auth_config = app.auth.config.?;
-    const secure = auth_config.cookie_secure or isHttps(request);
+    const secure = auth_config.cookie_secure or isHttpsValue(requestHeader(request, "x-forwarded-proto"));
+    return sessionCookieValue(allocator, auth_config.session_ttl_s, secure, token);
+}
+
+fn sessionCookieValue(allocator: std.mem.Allocator, ttl_s: u64, secure: bool, token: []const u8) ![]const u8 {
     return std.fmt.allocPrint(allocator, "{s}={s}; Path=/; HttpOnly; SameSite=Lax; Max-Age={d}{s}", .{
         auth.session_cookie,
         token,
-        auth_config.session_ttl_s,
+        ttl_s,
         if (secure) "; Secure" else "",
     });
 }
 
-fn isHttps(request: *std.http.Server.Request) bool {
-    const proto = requestHeader(request, "x-forwarded-proto") orelse return false;
-    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, proto, " \t"), "https");
+fn isHttpsValue(proto: ?[]const u8) bool {
+    const value = proto orelse return false;
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "https");
 }
 
-fn cookieValue(request: *std.http.Server.Request, name: []const u8) ?[]const u8 {
-    const header = requestHeader(request, "cookie") orelse return null;
-    var parts = std.mem.splitScalar(u8, header, ';');
+fn cookieValueFromHeader(header: ?[]const u8, name: []const u8) ?[]const u8 {
+    const text = header orelse return null;
+    var parts = std.mem.splitScalar(u8, text, ';');
     while (parts.next()) |part| {
         const item = std.mem.trim(u8, part, " \t");
         const equals = std.mem.indexOfScalar(u8, item, '=') orelse continue;
@@ -377,15 +396,19 @@ fn cookieValue(request: *std.http.Server.Request, name: []const u8) ?[]const u8 
     return null;
 }
 
+fn cookieValue(request: *std.http.Server.Request, name: []const u8) ?[]const u8 {
+    return cookieValueFromHeader(requestHeader(request, "cookie"), name);
+}
+
 /// Rejects cross-site form posts. Same-origin fetches send an Origin header that
 /// matches Host; non-browser clients without an Origin header are let through.
-fn sameOrigin(request: *std.http.Server.Request) bool {
-    if (requestHeader(request, "sec-fetch-site")) |site| {
-        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, site, " \t"), "cross-site")) return false;
+fn sameOriginValues(site: ?[]const u8, origin_header: ?[]const u8, host_header: ?[]const u8) bool {
+    if (site) |value| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "cross-site")) return false;
     }
 
-    const origin = requestHeader(request, "origin") orelse return true;
-    const host = requestHeader(request, "host") orelse return true;
+    const origin = origin_header orelse return true;
+    const host = host_header orelse return true;
     const trimmed = std.mem.trim(u8, origin, " \t");
     const after_scheme = if (std.mem.startsWith(u8, trimmed, "https://"))
         trimmed["https://".len..]
@@ -396,6 +419,14 @@ fn sameOrigin(request: *std.http.Server.Request) bool {
 
     const origin_host = after_scheme[0 .. std.mem.indexOfScalar(u8, after_scheme, '/') orelse after_scheme.len];
     return std.ascii.eqlIgnoreCase(stripPort(origin_host), stripPort(std.mem.trim(u8, host, " \t")));
+}
+
+fn sameOrigin(request: *std.http.Server.Request) bool {
+    return sameOriginValues(
+        requestHeader(request, "sec-fetch-site"),
+        requestHeader(request, "origin"),
+        requestHeader(request, "host"),
+    );
 }
 
 fn stripPort(host: []const u8) []const u8 {
@@ -443,6 +474,9 @@ fn handleChat(app: *App, allocator: std.mem.Allocator, request: *std.http.Server
     defer _ = app.active_chats.fetchSub(1, .acq_rel);
 
     const sql_prefix = "/sql ";
+    if (std.mem.eql(u8, message, "/sql")) {
+        return respondJson(request, allocator, .bad_request, ErrorResponse{ .@"error" = "usage: /sql SELECT ..." });
+    }
     if (std.mem.startsWith(u8, message, sql_prefix)) {
         return runDirectSql(app, allocator, request, std.mem.trim(u8, message[sql_prefix.len..], " \t\r\n"));
     }
@@ -570,4 +604,593 @@ fn respondJsonExtra(
 ) !void {
     const body = try std.json.stringifyAlloc(allocator, value, .{});
     return respondExtra(request, status, "application/json; charset=utf-8", body, extra);
+}
+
+const testing = std.testing;
+
+test "stripPort only strips a single port separator" {
+    try testing.expectEqualStrings("example.com", stripPort("example.com:8080"));
+    try testing.expectEqualStrings("example.com", stripPort("example.com"));
+    try testing.expectEqualStrings("[::1]:8080", stripPort("[::1]:8080"));
+    try testing.expectEqualStrings("a:b:c", stripPort("a:b:c"));
+}
+
+test "cookieValueFromHeader finds exactly the named cookie" {
+    try testing.expectEqualStrings(
+        "abc",
+        cookieValueFromHeader("theme=dark; totenschloss_session=abc; x=1", auth.session_cookie).?,
+    );
+    try testing.expectEqualStrings(
+        "abc",
+        cookieValueFromHeader("totenschloss_session=abc", auth.session_cookie).?,
+    );
+    try testing.expectEqualStrings(
+        "abc=def",
+        cookieValueFromHeader(" totenschloss_session=abc=def ;", auth.session_cookie).?,
+    );
+    try testing.expect(cookieValueFromHeader("session=abc", auth.session_cookie) == null);
+    try testing.expect(cookieValueFromHeader("totenschloss_session", auth.session_cookie) == null);
+    try testing.expect(cookieValueFromHeader(null, auth.session_cookie) == null);
+}
+
+test "sameOriginValues accepts same hosts and rejects cross-site posts" {
+    try testing.expect(sameOriginValues(null, null, null));
+    try testing.expect(sameOriginValues(null, "https://example.com", "example.com"));
+    // Ports are stripped on both sides because a reverse proxy may rewrite either.
+    try testing.expect(sameOriginValues(null, " http://Example.com:8080/chat ", "example.com:9090"));
+    try testing.expect(sameOriginValues("same-origin", "https://example.com", "example.com"));
+    try testing.expect(!sameOriginValues("cross-site", "https://example.com", "example.com"));
+    try testing.expect(!sameOriginValues("Cross-Site", null, null));
+    try testing.expect(!sameOriginValues(null, "https://evil.example", "example.com"));
+    try testing.expect(!sameOriginValues(null, "ftp://example.com", "example.com"));
+    // A non-browser client without Host is let through, as before.
+    try testing.expect(sameOriginValues(null, "https://evil.example", null));
+}
+
+test "isHttpsValue accepts the proxy header spelling" {
+    try testing.expect(isHttpsValue("https"));
+    try testing.expect(isHttpsValue(" HTTPS "));
+    try testing.expect(!isHttpsValue("http"));
+    try testing.expect(!isHttpsValue("https,http"));
+    try testing.expect(!isHttpsValue(null));
+}
+
+test "sessionCookieValue marks the cookie secure only when asked" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const plain = try sessionCookieValue(arena.allocator(), 3600, false, "tok");
+    try testing.expectEqualStrings(
+        "totenschloss_session=tok; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600",
+        plain,
+    );
+    const secure = try sessionCookieValue(arena.allocator(), 60, true, "tok");
+    try testing.expect(std.mem.endsWith(u8, secure, "; Secure"));
+}
+
+test "sanitizeHistory keeps recent, well-formed turns" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const oversized = "x" ** (max_history_bytes + 1);
+    const history = [_]chat.Message{
+        .{ .role = "assistant", .content = "leading assistant" },
+        .{ .role = "user", .content = "  hello  " },
+        .{ .role = "system", .content = "wrong role" },
+        .{ .role = "assistant", .content = "   " },
+        .{ .role = "assistant", .content = "hi there" },
+        .{ .role = "user", .content = oversized },
+        .{ .role = "user", .content = "last" },
+    };
+    const kept = try sanitizeHistory(a, &history);
+    try testing.expectEqual(@as(usize, 3), kept.len);
+    try testing.expectEqualStrings("user", kept[0].role);
+    try testing.expectEqualStrings("hello", kept[0].content);
+    try testing.expectEqualStrings("hi there", kept[1].content);
+    try testing.expectEqualStrings("last", kept[2].content);
+
+    try testing.expectEqual(@as(usize, 0), (try sanitizeHistory(a, &.{})).len);
+}
+
+test "sanitizeHistory keeps only the last ten turns" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var history: [15]chat.Message = undefined;
+    for (&history, 0..) |*turn, index| {
+        turn.* = .{ .role = "user", .content = try std.fmt.allocPrint(a, "turn {d}", .{index}) };
+    }
+    const kept = try sanitizeHistory(a, &history);
+    try testing.expectEqual(@as(usize, max_history_turns), kept.len);
+    try testing.expectEqualStrings("turn 5", kept[0].content);
+    try testing.expectEqualStrings("turn 14", kept[kept.len - 1].content);
+}
+
+// ---- HTTP integration tests -------------------------------------------------
+
+const TestListener = struct {
+    listener: std.net.Server,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    port: u16,
+
+    fn init() !TestListener {
+        const address = try std.net.Address.parseIp4("127.0.0.1", 0);
+        var listener = try address.listen(.{ .reuse_address = true });
+        errdefer listener.deinit();
+        return .{ .listener = listener, .port = listener.listen_address.getPort() };
+    }
+
+    fn run(self: *TestListener, app: *App) !void {
+        self.thread = try std.Thread.spawn(.{}, acceptLoop, .{ app, &self.listener, &self.stop });
+    }
+
+    fn deinit(self: *TestListener) void {
+        if (self.thread) |thread| {
+            self.stop.store(true, .release);
+            // Unblock accept() so the loop can observe the flag.
+            const address = std.net.Address.parseIp4("127.0.0.1", self.port) catch unreachable;
+            if (std.net.tcpConnectToAddress(address)) |stream| {
+                stream.close();
+            } else |_| {}
+            thread.join();
+        }
+        self.listener.deinit();
+    }
+};
+
+fn testApp(allocator: std.mem.Allocator, storage_dir: []const u8, auth_config: ?config.WebAuth) !App {
+    return .{
+        .allocator = allocator,
+        .config = .{
+            .port = 0,
+            .storage_dir = storage_dir,
+            .extension_dir = "/tmp",
+            .temp_dir = "/tmp",
+            .lake_catalog = config.default_lake_catalog,
+            .llm = null,
+            .web_auth = auth_config,
+            .query_timeout_ms = 30_000,
+            .max_concurrent_requests = 4,
+        },
+        .model = null,
+        .active_chats = std.atomic.Value(u32).init(0),
+        .auth = try auth.State.init(allocator, auth_config, storage_dir),
+    };
+}
+
+fn httpRequest(
+    allocator: std.mem.Allocator,
+    port: u16,
+    method: []const u8,
+    path: []const u8,
+    headers: []const [2][]const u8,
+    body: ?[]const u8,
+) ![]u8 {
+    const address = try std.net.Address.parseIp4("127.0.0.1", port);
+    var stream = try std.net.tcpConnectToAddress(address);
+    defer stream.close();
+
+    var bytes = std.ArrayList(u8).init(allocator);
+    defer bytes.deinit();
+    const writer = bytes.writer();
+    try writer.print("{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n", .{ method, path, port });
+    for (headers) |header| try writer.print("{s}: {s}\r\n", .{ header[0], header[1] });
+    if (body) |content| {
+        try writer.print("Content-Type: application/json\r\nContent-Length: {d}\r\n", .{content.len});
+    }
+    try writer.writeAll("\r\n");
+    if (body) |content| try writer.writeAll(content);
+
+    try stream.writeAll(bytes.items);
+    var reader = stream.reader();
+    return reader.readAllAlloc(allocator, 1 << 20);
+}
+
+fn bodyOf(response: []const u8) []const u8 {
+    const split = std.mem.indexOf(u8, response, "\r\n\r\n") orelse return "";
+    return response[split + 4 ..];
+}
+
+fn expectStatus(response: []const u8, status: u16) !void {
+    var prefix: [24]u8 = undefined;
+    const line = try std.fmt.bufPrint(&prefix, "HTTP/1.1 {d} ", .{status});
+    try testing.expect(std.mem.startsWith(u8, response, line));
+}
+
+fn headerValue(response: []const u8, name: []const u8) ?[]const u8 {
+    const head_end = std.mem.indexOf(u8, response, "\r\n\r\n") orelse response.len;
+    var lines = std.mem.splitSequence(u8, response[0..head_end], "\r\n");
+    _ = lines.next(); // status line
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], name)) {
+            return std.mem.trim(u8, line[colon + 1 ..], " \t");
+        }
+    }
+    return null;
+}
+
+fn cookieOf(response: []const u8) ?[]const u8 {
+    const set_cookie = headerValue(response, "set-cookie") orelse return null;
+    const end = std.mem.indexOfScalar(u8, set_cookie, ';') orelse set_cookie.len;
+    return set_cookie[0..end];
+}
+
+fn jsonOf(allocator: std.mem.Allocator, response: []const u8) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, allocator, bodyOf(response), .{});
+}
+
+fn errorOf(allocator: std.mem.Allocator, response: []const u8) ![]const u8 {
+    const value = try jsonOf(allocator, response);
+    return value.object.get("error").?.string;
+}
+
+fn expectError(response: []const u8, allocator: std.mem.Allocator, text: []const u8) !void {
+    try testing.expectEqualStrings(text, try errorOf(allocator, response));
+}
+
+test "serves pages and assets and rejects cross-site posts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const storage_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(storage_dir);
+
+    var app = try testApp(testing.allocator, storage_dir, null);
+    defer app.auth.deinit();
+    var server = try TestListener.init();
+    try server.run(&app);
+    defer server.deinit();
+
+    const up = try httpRequest(a, server.port, "GET", "/up", &.{}, null);
+    try expectStatus(up, 200);
+    try testing.expectEqualStrings("ok", bodyOf(up));
+    try testing.expectEqualStrings("text/plain; charset=utf-8", headerValue(up, "content-type").?);
+    try testing.expect(headerValue(up, "content-security-policy") != null);
+    try testing.expectEqualStrings("no-store", headerValue(up, "cache-control").?);
+
+    for ([_][]const u8{ "/", "/index.html", "/login", "/signup" }) |path| {
+        const page = try httpRequest(a, server.port, "GET", path, &.{}, null);
+        try expectStatus(page, 200);
+        try testing.expectEqualStrings("text/html; charset=utf-8", headerValue(page, "content-type").?);
+        try testing.expect(std.mem.startsWith(u8, bodyOf(page), "<!doctype html>"));
+    }
+
+    const script = try httpRequest(a, server.port, "GET", "/app.js", &.{}, null);
+    try expectStatus(script, 200);
+    try testing.expectEqualStrings("text/javascript; charset=utf-8", headerValue(script, "content-type").?);
+
+    const style = try httpRequest(a, server.port, "GET", "/style.css", &.{}, null);
+    try expectStatus(style, 200);
+    try testing.expectEqualStrings("text/css; charset=utf-8", headerValue(style, "content-type").?);
+    try testing.expect(std.mem.indexOf(u8, bodyOf(style), "--bg:") != null);
+
+    const missing = try httpRequest(a, server.port, "GET", "/nope", &.{}, null);
+    try expectStatus(missing, 404);
+    try expectError(missing, a, "not found");
+
+    const blocked = try httpRequest(
+        a,
+        server.port,
+        "POST",
+        "/api/auth/logout",
+        &.{.{ "Origin", "http://evil.example" }},
+        "{}",
+    );
+    try expectStatus(blocked, 403);
+    try expectError(blocked, a, "cross-site request refused");
+
+    const allowed = try httpRequest(
+        a,
+        server.port,
+        "POST",
+        "/api/auth/logout",
+        &.{.{ "Origin", "http://127.0.0.1" }},
+        "{}",
+    );
+    try expectStatus(allowed, 200);
+    try testing.expect(std.mem.indexOf(u8, headerValue(allowed, "set-cookie").?, "Max-Age=0") != null);
+}
+
+test "auth endpoints report that login is disabled" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const storage_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(storage_dir);
+
+    var app = try testApp(testing.allocator, storage_dir, null);
+    defer app.auth.deinit();
+    var server = try TestListener.init();
+    try server.run(&app);
+    defer server.deinit();
+
+    const me = try httpRequest(a, server.port, "GET", "/api/auth/me", &.{}, null);
+    try expectStatus(me, 200);
+    const me_value = try jsonOf(a, me);
+    try testing.expect(!me_value.object.get("auth_enabled").?.bool);
+    try testing.expect(me_value.object.get("authenticated").?.bool);
+    try testing.expect(me_value.object.get("user").? == .null);
+
+    const login = try httpRequest(a, server.port, "POST", "/api/auth/login", &.{}, "{}");
+    try expectStatus(login, 404);
+    try expectError(login, a, "login is disabled on this server");
+
+    const signup = try httpRequest(a, server.port, "POST", "/api/auth/signup", &.{}, "{}");
+    try expectStatus(signup, 404);
+    try expectError(signup, a, "signup is disabled on this server");
+
+    const list = try httpRequest(a, server.port, "GET", "/api/invites", &.{}, null);
+    try expectStatus(list, 404);
+    try expectError(list, a, "login is disabled on this server");
+
+    const create = try httpRequest(a, server.port, "POST", "/api/invites", &.{}, "{}");
+    try expectStatus(create, 404);
+    try expectError(create, a, "login is disabled on this server");
+}
+
+test "chat rejects bad input before reaching the model or the lake" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const storage_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(storage_dir);
+
+    var app = try testApp(testing.allocator, storage_dir, null);
+    defer app.auth.deinit();
+    var server = try TestListener.init();
+    try server.run(&app);
+    defer server.deinit();
+
+    const malformed = try httpRequest(a, server.port, "POST", "/api/chat", &.{}, "not json");
+    try expectStatus(malformed, 400);
+    try expectError(malformed, a, "body must be JSON with a message field");
+
+    const empty = try httpRequest(a, server.port, "POST", "/api/chat", &.{}, "{\"message\":\"   \"}");
+    try expectStatus(empty, 400);
+    try expectError(empty, a, "message is empty");
+
+    const long_body = try std.fmt.allocPrint(a, "{{\"message\":\"{s}\"}}", .{"x" ** (max_message_bytes + 1)});
+    const long = try httpRequest(a, server.port, "POST", "/api/chat", &.{}, long_body);
+    try expectStatus(long, 400);
+    try expectError(long, a, "message is too long");
+
+    const usage = try httpRequest(a, server.port, "POST", "/api/chat", &.{}, "{\"message\":\"/sql \"}");
+    try expectStatus(usage, 400);
+    try expectError(usage, a, "usage: /sql SELECT ...");
+
+    const no_model = try httpRequest(a, server.port, "POST", "/api/chat", &.{}, "{\"message\":\"who is the best player?\"}");
+    try expectStatus(no_model, 503);
+    try testing.expect(std.mem.indexOf(u8, try errorOf(a, no_model), "ANTHROPIC_API_KEY") != null);
+
+    app.active_chats.store(app.config.max_concurrent_requests, .release);
+    const busy = try httpRequest(a, server.port, "POST", "/api/chat", &.{}, "{\"message\":\"hi\"}");
+    app.active_chats.store(0, .release);
+    try expectStatus(busy, 429);
+    try expectError(busy, a, "busy, try again in a moment");
+}
+
+test "login, invite, signup, admin access and logout work end to end" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const storage_dir = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(storage_dir);
+
+    const auth_config = config.WebAuth{
+        .admin_username = "admin",
+        .admin_password = "correct horse battery",
+        .session_ttl_s = 3600,
+        .invite_ttl_s = 3600,
+        .cookie_secure = false,
+    };
+    var app = try testApp(testing.allocator, storage_dir, auth_config);
+    defer app.auth.deinit();
+    var server = try TestListener.init();
+    try server.run(&app);
+    defer server.deinit();
+
+    const anon = try jsonOf(a, try httpRequest(a, server.port, "GET", "/api/auth/me", &.{}, null));
+    try testing.expect(anon.object.get("auth_enabled").?.bool);
+    try testing.expect(!anon.object.get("authenticated").?.bool);
+
+    const need_login = try httpRequest(a, server.port, "POST", "/api/chat", &.{}, "{\"message\":\"hi\"}");
+    try expectStatus(need_login, 401);
+    try expectError(need_login, a, "please sign in");
+
+    const wrong = try httpRequest(
+        a,
+        server.port,
+        "POST",
+        "/api/auth/login",
+        &.{},
+        "{\"username\":\"admin\",\"password\":\"not the password\"}",
+    );
+    try expectStatus(wrong, 401);
+    try expectError(wrong, a, "wrong username or password");
+
+    const login = try httpRequest(
+        a,
+        server.port,
+        "POST",
+        "/api/auth/login",
+        &.{},
+        "{\"username\":\"admin\",\"password\":\"correct horse battery\"}",
+    );
+    try expectStatus(login, 200);
+    const admin_cookie = cookieOf(login).?;
+    try testing.expect(std.mem.startsWith(u8, admin_cookie, "totenschloss_session="));
+    try testing.expect(std.mem.indexOf(u8, headerValue(login, "set-cookie").?, "HttpOnly") != null);
+    try testing.expect(std.mem.indexOf(u8, headerValue(login, "set-cookie").?, "Secure") == null);
+
+    const me = try jsonOf(a, try httpRequest(
+        a,
+        server.port,
+        "GET",
+        "/api/auth/me",
+        &.{.{ "Cookie", admin_cookie }},
+        null,
+    ));
+    try testing.expect(me.object.get("authenticated").?.bool);
+    try testing.expect(me.object.get("user").?.object.get("is_admin").?.bool);
+    try testing.expectEqualStrings("admin", me.object.get("user").?.object.get("username").?.string);
+
+    const list_empty = try jsonOf(a, try httpRequest(
+        a,
+        server.port,
+        "GET",
+        "/api/invites",
+        &.{.{ "Cookie", admin_cookie }},
+        null,
+    ));
+    try testing.expectEqual(@as(usize, 0), list_empty.object.get("invites").?.array.items.len);
+
+    const created = try jsonOf(a, try httpRequest(
+        a,
+        server.port,
+        "POST",
+        "/api/invites",
+        &.{.{ "Cookie", admin_cookie }},
+        "{}",
+    ));
+    const invite_code = created.object.get("code").?.string;
+    const invite_id = created.object.get("id").?.string;
+    try testing.expectEqual(@as(usize, 32), invite_code.len);
+    try testing.expect(std.mem.startsWith(u8, created.object.get("path").?.string, "/signup?invite="));
+
+    const signup_body = try std.fmt.allocPrint(
+        a,
+        "{{\"invite\":\"{s}\",\"username\":\"player-one\",\"password\":\"hunter2!!\"}}",
+        .{invite_code},
+    );
+    const signup = try httpRequest(a, server.port, "POST", "/api/auth/signup", &.{}, signup_body);
+    try expectStatus(signup, 200);
+    const player_cookie = cookieOf(signup).?;
+    const signup_value = try jsonOf(a, signup);
+    try testing.expectEqualStrings("player-one", signup_value.object.get("user").?.object.get("username").?.string);
+    try testing.expect(!signup_value.object.get("user").?.object.get("is_admin").?.bool);
+
+    const reused = try httpRequest(
+        a,
+        server.port,
+        "POST",
+        "/api/auth/signup",
+        &.{},
+        try std.fmt.allocPrint(
+            a,
+            "{{\"invite\":\"{s}\",\"username\":\"player-two\",\"password\":\"hunter2!!\"}}",
+            .{invite_code},
+        ),
+    );
+    try expectStatus(reused, 400);
+    try expectError(reused, a, "this invite is invalid, expired or already used");
+
+    const forbidden = try httpRequest(
+        a,
+        server.port,
+        "GET",
+        "/api/invites",
+        &.{.{ "Cookie", player_cookie }},
+        null,
+    );
+    try expectStatus(forbidden, 403);
+    try expectError(forbidden, a, "admins only");
+
+    const revoke_used = try httpRequest(
+        a,
+        server.port,
+        "POST",
+        "/api/invites/revoke",
+        &.{.{ "Cookie", admin_cookie }},
+        try std.fmt.allocPrint(a, "{{\"id\":\"{s}\"}}", .{invite_id}),
+    );
+    try expectStatus(revoke_used, 409);
+    try expectError(revoke_used, a, "an invite that was used cannot be revoked");
+
+    const revoke_unknown = try httpRequest(
+        a,
+        server.port,
+        "POST",
+        "/api/invites/revoke",
+        &.{.{ "Cookie", admin_cookie }},
+        "{\"id\":\"nope\"}",
+    );
+    try expectStatus(revoke_unknown, 404);
+    try expectError(revoke_unknown, a, "no such invite");
+
+    const second = try jsonOf(a, try httpRequest(
+        a,
+        server.port,
+        "POST",
+        "/api/invites",
+        &.{.{ "Cookie", admin_cookie }},
+        "{\"expires_in_hours\":1}",
+    ));
+    const revoked = try httpRequest(
+        a,
+        server.port,
+        "POST",
+        "/api/invites/revoke",
+        &.{.{ "Cookie", admin_cookie }},
+        try std.fmt.allocPrint(a, "{{\"id\":\"{s}\"}}", .{second.object.get("id").?.string}),
+    );
+    try expectStatus(revoked, 200);
+    try testing.expect((try jsonOf(a, revoked)).object.get("revoked").?.bool);
+
+    const list = try jsonOf(a, try httpRequest(
+        a,
+        server.port,
+        "GET",
+        "/api/invites",
+        &.{.{ "Cookie", admin_cookie }},
+        null,
+    ));
+    try testing.expectEqual(@as(usize, 1), list.object.get("invites").?.array.items.len);
+    try testing.expectEqualStrings("used", list.object.get("invites").?.array.items[0].object.get("status").?.string);
+
+    const logout = try httpRequest(
+        a,
+        server.port,
+        "POST",
+        "/api/auth/logout",
+        &.{.{ "Cookie", player_cookie }},
+        "{}",
+    );
+    try expectStatus(logout, 200);
+    try testing.expect(std.mem.indexOf(u8, headerValue(logout, "set-cookie").?, "Max-Age=0") != null);
+
+    const after_logout = try jsonOf(a, try httpRequest(
+        a,
+        server.port,
+        "GET",
+        "/api/auth/me",
+        &.{.{ "Cookie", player_cookie }},
+        null,
+    ));
+    try testing.expect(!after_logout.object.get("authenticated").?.bool);
+
+    const https_login = try httpRequest(
+        a,
+        server.port,
+        "POST",
+        "/api/auth/login",
+        &.{.{ "X-Forwarded-Proto", "https" }},
+        "{\"username\":\"admin\",\"password\":\"correct horse battery\"}",
+    );
+    try expectStatus(https_login, 200);
+    try testing.expect(std.mem.endsWith(u8, headerValue(https_login, "set-cookie").?, "; Secure"));
 }

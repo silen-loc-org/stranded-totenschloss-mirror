@@ -288,3 +288,111 @@ test "watchdog interrupts a query that passes its deadline" {
     defer result.deinit();
     try std.testing.expect(!result.ok);
 }
+
+test "collect copies columns and rows, including NULL" {
+    var database = try duckdb.Database.openMemory("/tmp", "/tmp");
+    defer database.close();
+    var connection = try duckdb.Connection.connect(&database);
+    defer connection.disconnect();
+
+    var result = connection.query("SELECT 42 AS number, NULL::VARCHAR AS missing, 'text' AS label");
+    defer result.deinit();
+    try std.testing.expect(result.ok);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const output = try collect(arena.allocator(), "SELECT ...", &result);
+    try std.testing.expectEqual(@as(usize, 3), output.columns.len);
+    try std.testing.expectEqualStrings("number", output.columns[0]);
+    try std.testing.expectEqualStrings("missing", output.columns[1]);
+    try std.testing.expectEqualStrings("label", output.columns[2]);
+    try std.testing.expectEqual(@as(usize, 1), output.rows.len);
+    try std.testing.expectEqualStrings("42", output.rows[0][0].?);
+    try std.testing.expect(output.rows[0][1] == null);
+    try std.testing.expectEqualStrings("text", output.rows[0][2].?);
+    try std.testing.expectEqual(@as(usize, 1), output.total_rows);
+}
+
+test "collect caps returned rows at max_rows_returned" {
+    var database = try duckdb.Database.openMemory("/tmp", "/tmp");
+    defer database.close();
+    var connection = try duckdb.Connection.connect(&database);
+    defer connection.disconnect();
+
+    var result = connection.query("SELECT range AS n FROM range(300)");
+    defer result.deinit();
+    try std.testing.expect(result.ok);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const output = try collect(arena.allocator(), "SELECT range AS n FROM range(300)", &result);
+    try std.testing.expectEqual(@as(usize, 300), output.total_rows);
+    try std.testing.expectEqual(max_rows_returned, output.rows.len);
+    try std.testing.expectEqualStrings("0", output.rows[0][0].?);
+    try std.testing.expectEqualStrings("199", output.rows[max_rows_returned - 1][0].?);
+}
+
+fn testSession(database: *duckdb.Database, connection: *duckdb.Connection) Session {
+    return .{ .database = database.*, .connection = connection.*, .timeout_ms = 5_000 };
+}
+
+test "runQuery rejects guarded statements and returns rows for selects" {
+    var database = try duckdb.Database.openMemory("/tmp", "/tmp");
+    var connection = try duckdb.Connection.connect(&database);
+    var sess = testSession(&database, &connection);
+    defer sess.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const rejected = try sess.runQuery(a, "DROP TABLE lake.leaderboard");
+    try std.testing.expect(std.mem.indexOf(u8, rejected.error_message.?, "SELECT") != null);
+    try std.testing.expectEqual(@as(usize, 0), rejected.rows.len);
+
+    const multi = try sess.runQuery(a, "SELECT 1; SELECT 2");
+    try std.testing.expectEqualStrings("exactly one SQL statement is allowed", multi.error_message.?);
+
+    const missing = try sess.runQuery(a, "SELECT * FROM missing_table");
+    try std.testing.expect(std.mem.indexOf(u8, missing.error_message.?, "missing_table") != null);
+
+    const ok = try sess.runQuery(a, "SELECT 42 AS answer, NULL::VARCHAR AS note");
+    try std.testing.expect(ok.error_message == null);
+    try std.testing.expectEqualStrings("answer", ok.columns[0]);
+    try std.testing.expectEqualStrings("42", ok.rows[0][0].?);
+    try std.testing.expect(ok.rows[0][1] == null);
+    try std.testing.expectEqual(@as(usize, 1), ok.total_rows);
+}
+
+test "describe lists lake tables in a compact form" {
+    var database = try duckdb.Database.openMemory("/tmp", "/tmp");
+    var connection = try duckdb.Connection.connect(&database);
+    var sess = testSession(&database, &connection);
+    defer sess.deinit();
+
+    try execute(&connection, "ATTACH ':memory:' AS lake");
+    try execute(&connection, "CREATE TABLE lake.heroes (id INTEGER, name VARCHAR)");
+    try execute(&connection, "CREATE TABLE lake.matches (id BIGINT)");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try sess.describe(arena.allocator());
+    try std.testing.expectEqualStrings(
+        "lake.heroes (id INTEGER, name VARCHAR)\nlake.matches (id BIGINT)\n",
+        text,
+    );
+}
+
+test "describe reports an empty lake" {
+    var database = try duckdb.Database.openMemory("/tmp", "/tmp");
+    var connection = try duckdb.Connection.connect(&database);
+    var sess = testSession(&database, &connection);
+    defer sess.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings(
+        "no tables are visible in the lake",
+        try sess.describe(arena.allocator()),
+    );
+}

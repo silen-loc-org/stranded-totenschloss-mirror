@@ -435,9 +435,9 @@
     return wrap;
   }
 
-  function renderQuery(query) {
+  function renderQuery(query, open) {
     const details = el("details", "query");
-    details.open = !query.error_message;
+    details.open = open;
 
     const summary = el(
       "summary",
@@ -451,6 +451,22 @@
     } else if (query.columns.length > 0) {
       details.append(renderTable(query));
     }
+    return details;
+  }
+
+  // The reply itself should read like a conversation. The lookups that produced it stay
+  // behind one collapsed link, so SQL and column names never sit in the answer by default.
+  function renderData(queries) {
+    const usable = queries.filter((query) => !query.error_message && query.columns.length > 0);
+    if (usable.length === 0) return null;
+
+    const details = el("details", "query chat-data");
+    details.append(el("summary", null, "See the data behind this answer"));
+    usable.forEach((query) => {
+      const body = el("div", "lookup");
+      body.append(el("pre", "sql", query.sql), renderTable(query));
+      details.append(body);
+    });
     return details;
   }
 
@@ -481,7 +497,14 @@
 
       const reply = addMessage("assistant", data.answer || "");
       if (!data.answer) reply.classList.add("no-text");
-      (data.queries || []).forEach((query) => reply.append(renderQuery(query)));
+      const queries = data.queries || [];
+      if (isDirectSql) {
+        // A /sql request asked for the query, so its result is the answer.
+        queries.forEach((query) => reply.append(renderQuery(query, true)));
+      } else {
+        const panel = renderData(queries);
+        if (panel) reply.append(panel);
+      }
       if (!isDirectSql && data.answer) {
         state.history.push({ role: "user", content: text }, { role: "assistant", content: data.answer });
       }
