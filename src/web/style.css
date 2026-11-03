@@ -213,6 +213,29 @@ code {
   border-bottom: 1px solid var(--line);
 }
 
+/* In a chat reply the lookups start collapsed and read as a quiet link. */
+.query.chat-data:not([open]) {
+  border: 0;
+  background: none;
+}
+
+.query.chat-data:not([open]) summary {
+  display: inline-block;
+  padding: 2px 0;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+  text-decoration: underline dotted;
+}
+
+.query.chat-data:not([open]) summary:hover {
+  color: var(--bone);
+}
+
+.query .lookup + .lookup {
+  border-top: 1px solid var(--line);
+}
+
 .query .sql {
   margin: 0;
   padding: 10px 12px;
