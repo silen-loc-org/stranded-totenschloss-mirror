@@ -44,6 +44,11 @@ pub fn main() !void {
 
 test {
     _ = @import("auth.zig");
+    _ = @import("chat.zig");
+    _ = @import("config.zig");
+    _ = @import("duckdb.zig");
+    _ = @import("llm.zig");
+    _ = @import("server.zig");
     _ = @import("session.zig");
     _ = @import("sql_guard.zig");
 }
