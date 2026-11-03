@@ -12,6 +12,10 @@ const log = std.log.scoped(.chat);
 const max_steps = 8;
 const max_rows_for_model = 50;
 const max_cell_chars = 120;
+/// Keeps one chat inside the reverse proxy's request timeout. A query cannot be
+/// checked while it runs, so this budget is tested between steps.
+const max_answer_ms = 45_000;
+const too_slow_text = "That question needs more match data than I can look through at once. Try a recent period, such as the last day or week.";
 
 pub const Message = struct {
     role: []const u8,
@@ -33,9 +37,17 @@ const system_prompt =
     \\no code, no SQL, no table or column names, no error messages, no talk of databases or permissions.
     \\If a lookup fails, quietly try another way or say that you could not find that information.
     \\
-    \\Data notes for yourself (never repeat them as jargon): the leaderboard and match player data are
-    \\in lake.leaderboard and lake.match_player_latest; prefer lake.match_player_latest, which has no duplicate rows.
-    \\Filter by match or player when you can, and aggregate rather than listing raw rows; you only see 50 rows at a time.
+    \\Data notes for yourself (never repeat them as jargon):
+    \\- lake.leaderboard and lake.hero_leaderboard are small; query them directly.
+    \\- lake.match_player is enormous: hundreds of millions of player rows across hundreds of gigabytes.
+    \\  Only query it with a recent start_time window (for example WHERE start_time > now() - INTERVAL 1 DAY)
+    \\  or a narrow match_id range. A full-history scan cannot finish.
+    \\- lake.match_player_latest removes duplicate rows, but it reads the whole match history before filtering.
+    \\  Never use it without a start_time or match_id filter.
+    \\- When a question spans matches and does not name a period ("which heroes win the most games?",
+    \\  "who wins the most?"), use the last 24 hours and say which period you used. If someone asks for all
+    \\  time, explain that a full-history scan is too large and offer the last day or week instead.
+    \\- Wins are rows where won is true; games are all rows. Aggregate rather than listing raw rows; you see 50 at a time.
     \\
     \\How to reply:
     \\- Answer the question directly, with the numbers people care about, in a sentence or a short list.
@@ -81,8 +93,13 @@ fn converse(
     try conversation.append(try std.json.stringifyAlloc(allocator, Message{ .role = "user", .content = question }, .{}));
 
     var queries = std.ArrayList(session.QueryOutput).init(allocator);
+    const started_ms = std.time.milliTimestamp();
     var step: usize = 0;
     while (step < max_steps) : (step += 1) {
+        if (std.time.milliTimestamp() - started_ms >= max_answer_ms) {
+            log.warn("answer budget reached for question: {s}", .{question});
+            return .{ .text = too_slow_text, .queries = queries.items };
+        }
         const reply = try model.complete(allocator, system_prompt, tools_json, conversation.items);
         if (reply.tool_uses.len == 0) {
             return .{ .text = reply.text, .queries = queries.items };
@@ -401,7 +418,9 @@ test "converse runs run_sql and feeds the formatted rows back to the model" {
     try testing.expectEqualStrings("SELECT 1 AS n", sess.last_sql);
     try testing.expect(std.mem.indexOf(u8, model.last_message, "tool_result") != null);
     try testing.expect(std.mem.indexOf(u8, model.last_message, "toolu_1") != null);
-    try testing.expect(std.mem.indexOf(u8, model.last_message, "n\n1\n(1 rows)") != null);
+    // `last_message` is the serialized JSON tool-result message, so its newlines
+    // reach us as the two characters \ and n.
+    try testing.expect(std.mem.indexOf(u8, model.last_message, "n\\n1\\n(1 rows)") != null);
     try testing.expectEqual(@as(usize, 2), model.calls);
 }
 

@@ -195,6 +195,66 @@ pub const Extracted = struct {
     }
 };
 
+test "valueText converts a timestamp instead of failing" {
+    var database = try Database.openMemory("/tmp", "/tmp");
+    defer database.close();
+    var connection = try Connection.connect(&database);
+    defer connection.disconnect();
+
+    var result = connection.query("SELECT TIMESTAMP '2024-01-02 03:04:05' AS at");
+    defer result.deinit();
+    try std.testing.expect(result.ok);
+
+    const text = try result.valueText(std.testing.allocator, 0, 0);
+    defer if (text) |slice| std.testing.allocator.free(slice);
+    try std.testing.expectEqualStrings("2024-01-02 03:04:05", text.?);
+}
+
+fn formatTimestamp(allocator: std.mem.Allocator, timestamp: c.duckdb_timestamp) ![]u8 {
+    const parts = c.duckdb_from_timestamp(timestamp);
+    return std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
+        @as(u32, @intCast(parts.date.year)),
+        @as(u8, @intCast(parts.date.month)),
+        @as(u8, @intCast(parts.date.day)),
+        @as(u8, @intCast(parts.time.hour)),
+        @as(u8, @intCast(parts.time.min)),
+        @as(u8, @intCast(parts.time.sec)),
+    });
+}
+
+fn formatDate(allocator: std.mem.Allocator, date: c.duckdb_date) ![]u8 {
+    const parts = c.duckdb_from_date(date);
+    return std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2}", .{
+        @as(u32, @intCast(parts.year)),
+        @as(u8, @intCast(parts.month)),
+        @as(u8, @intCast(parts.day)),
+    });
+}
+
+fn formatTime(allocator: std.mem.Allocator, time: c.duckdb_time) ![]u8 {
+    const parts = c.duckdb_from_time(time);
+    return std.fmt.allocPrint(allocator, "{d:0>2}:{d:0>2}:{d:0>2}", .{
+        @as(u8, @intCast(parts.hour)),
+        @as(u8, @intCast(parts.min)),
+        @as(u8, @intCast(parts.sec)),
+    });
+}
+
+test "valueText does not crash when a TIMESTAMPTZ cannot be rendered" {
+    var database = try Database.openMemory("/tmp", "/tmp");
+    defer database.close();
+    var connection = try Connection.connect(&database);
+    defer connection.disconnect();
+
+    var result = connection.query("SELECT TIMESTAMPTZ '2024-01-02 03:04:05+00' AS at");
+    defer result.deinit();
+    try std.testing.expect(result.ok);
+
+    // The value may be null in this build, but it must not take the server down.
+    const text = try result.valueText(std.testing.allocator, 0, 0);
+    defer if (text) |slice| std.testing.allocator.free(slice);
+}
+
 pub const Result = struct {
     raw: c.duckdb_result,
     ok: bool,
@@ -224,7 +284,25 @@ pub const Result = struct {
     pub fn valueText(self: *Result, allocator: std.mem.Allocator, col: usize, row: usize) !?[]u8 {
         if (c.duckdb_value_is_null(&self.raw, @intCast(col), @intCast(row))) return null;
         const text = c.duckdb_value_varchar(&self.raw, @intCast(col), @intCast(row));
-        defer c.duckdb_free(text);
-        return try allocator.dupe(u8, std.mem.span(text));
+        if (text != null) {
+            defer c.duckdb_free(text);
+            return try allocator.dupe(u8, std.mem.span(text));
+        }
+        // `duckdb_value_varchar` returns a null pointer for TIMESTAMPTZ in the
+        // vendored build. Try the older size-aware accessor, then format the
+        // temporal types ourselves instead of showing the whole column as NULL.
+        const as_string = c.duckdb_value_string(&self.raw, @intCast(col), @intCast(row));
+        if (as_string.data != null) {
+            defer c.duckdb_free(as_string.data);
+            return try allocator.dupe(u8, as_string.data[0..as_string.size]);
+        }
+        return switch (c.duckdb_column_type(&self.raw, @intCast(col))) {
+            c.DUCKDB_TYPE_TIMESTAMP => try formatTimestamp(allocator, c.duckdb_value_timestamp(&self.raw, @intCast(col), @intCast(row))),
+            c.DUCKDB_TYPE_DATE => try formatDate(allocator, c.duckdb_value_date(&self.raw, @intCast(col), @intCast(row))),
+            c.DUCKDB_TYPE_TIME => try formatTime(allocator, c.duckdb_value_time(&self.raw, @intCast(col), @intCast(row))),
+            // TIMESTAMPTZ cannot be rendered by this DuckDB build without ICU
+            // timezone data; a null cell is better than a misleading epoch date.
+            else => null,
+        };
     }
 };
