@@ -66,7 +66,10 @@ User text is never spliced into SQL. Anything that reaches DuckDB goes through t
    disabled, and configuration is locked (`lock_configuration`) before any query runs.
    Remote reads stay on because the lake's data files are HTTPS.
 5. **Limits.** One private in-memory DuckDB per request, 1 GB memory cap, 30 s query timeout,
-   200 rows returned to the UI (50 to the model), at most 4 concurrent chats.
+   45 s per answer, 200 rows returned to the UI (50 to the model), at most 4 concurrent chats.
+   `lake.match_player` is hundreds of GB, so scans of it must filter `start_time` or `match_id`
+   (or be a metadata aggregate such as `count(*)`); other shapes are rejected before DuckDB
+   starts downloading data files.
 
 The model only sees the schema and results it asks for. The API key is read once at startup
 and never sent to the browser.

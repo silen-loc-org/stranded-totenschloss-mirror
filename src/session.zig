@@ -54,6 +54,10 @@ pub const Session = struct {
         try execute(&connection, "LOAD httpfs");
         try execute(&connection, attach);
         try execute(&connection, "SET memory_limit = '1GB'");
+        // Grouped queries over a few days of match data otherwise try to buffer the
+        // whole result in insertion order and hit the 1 GB cap; no reply depends on
+        // the incidental order of an un-ordered result.
+        try execute(&connection, "SET preserve_insertion_order = false");
         // The lake's data files are HTTPS, so httpfs stays on. Local files are off,
         // and the lock below means the model cannot switch this back.
         try execute(&connection, "SET disabled_filesystems = 'LocalFileSystem'");

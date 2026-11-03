@@ -93,7 +93,9 @@ out; the accounts themselves survive.
   if you care about the accounts; deleting it removes all users and invites (the env admin still works).
 - **Update**: build and push a new image, then restart (`docker restart totenschloss`) or update it in once.
 - **Logs**: `docker logs -f totenschloss`.
-- **Limits**: 4 chats at once (extra requests get HTTP 429), 30 s per query, 1 GB memory per query session.
+- **Limits**: 4 chats at once (extra requests get HTTP 429), 30 s per query, 45 s per answer,
+  1 GB memory per query session. Scans of the huge `lake.match_player` table must filter
+  `start_time` or `match_id`; unbounded scans are refused before data files are downloaded.
   Each chat opens a fresh session against the lake, so the first answer after a restart may take longer while the extensions load.
 
 ## Environment
